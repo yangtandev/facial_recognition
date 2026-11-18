@@ -10,6 +10,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import threading
 import urllib.parse
 import zipfile
 
@@ -117,18 +118,38 @@ def git_environment(config):
 
 
 def git(directory, config, *args, input=None):
+    # Git can report a broken transfer only after connectivity returns. Keep
+    # positive link-loss evidence for this command, never across commands.
+    network_command = any(command in args for command in ("fetch", "checkout"))
+    offline, stop = threading.Event(), threading.Event()
+    if network_command and links_offline():
+        offline.set()
+
+    def observe():
+        while not stop.wait(1):
+            if links_offline():
+                offline.set()
+
+    watcher = threading.Thread(target=observe, daemon=True)
+    if network_command:
+        watcher.start()
     try:
-        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true",
-                              "-C", str(directory), *args], env=git_environment(config), input=input,
-                              check=True, capture_output=True, text=True, timeout=1800).stdout.strip()
-    except subprocess.CalledProcessError as error:
-        # Never persist stderr: it may contain credentials/URLs. No blanket git retries.
-        diagnostics = (error.stderr or "").lower()
-        if links_offline() and any(text in diagnostics for text in (
-                "could not resolve host", "network is unreachable", "couldn't connect to server",
-                "failed to connect", "connection reset", "connection timed out", "recv failure", "early eof")):
-            raise NetworkInterruption("Git transfer failed with all network links down") from None
-        raise
+        try:
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true",
+                                  "-C", str(directory), *args], env=git_environment(config), input=input,
+                                  check=True, capture_output=True, text=True, timeout=1800).stdout.strip()
+        except subprocess.CalledProcessError as error:
+            # Never persist stderr: it may contain credentials/URLs.
+            diagnostics = (error.stderr or "").lower()
+            if network_command and (offline.is_set() or links_offline()) and any(text in diagnostics for text in (
+                    "could not resolve host", "network is unreachable", "couldn't connect to server",
+                    "failed to connect", "connection reset", "connection timed out", "recv failure", "early eof")):
+                raise NetworkInterruption("Git transfer failed after observed network link loss") from None
+            raise
+    finally:
+        stop.set()
+        if network_command:
+            watcher.join()
 
 
 def checkout(target, config, commit):
