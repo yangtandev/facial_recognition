@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -13,6 +14,7 @@ import random
 import re
 import sqlite3
 import socket
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -202,12 +204,38 @@ def host_boot_id():
 
 
 def links_offline():
-    """Positive local link-loss evidence; unknown/virtual interfaces fail closed."""
+    """Positive loss of usable links or IP configuration; unknown fails closed."""
     try:
         states = [path.read_text().strip() for path in Path("/sys/class/net").glob("*/operstate")
                   if path.parent.name != "lo"]
-        return bool(states) and all(state == "down" for state in states)
-    except OSError:
+        if not states:
+            return False
+        if all(state == "down" for state in states):
+            return True
+        # NetworkManager can remove the connection/IP while Ethernet carrier
+        # remains up. Carrier alone is not evidence of usable connectivity.
+        interfaces = json.loads(subprocess.check_output(
+            ["ip", "-j", "address", "show"], text=True, stderr=subprocess.DEVNULL, timeout=3))
+        if not isinstance(interfaces, list) or not interfaces:
+            return False
+        found = False
+        for interface in interfaces:
+            if not isinstance(interface, dict) or not isinstance(interface.get("ifname"), str):
+                return False
+            if interface["ifname"] == "lo":
+                continue
+            found = True
+            if not isinstance(interface.get("addr_info"), list):
+                return False
+            for item in interface["addr_info"]:
+                if item.get("family") not in ("inet", "inet6"):
+                    return False
+                address = ipaddress.ip_address(item["local"])
+                if not (address.is_loopback or address.is_unspecified
+                        or address.version == 6 and address.is_link_local):
+                    return False
+        return found
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
         return False
 
 
