@@ -13,7 +13,7 @@ import subprocess
 import urllib.parse
 import zipfile
 
-from ota.core import atomic_json, digest, read_json, request, sync_tree
+from ota.core import atomic_json, digest, read_json, request, sync_tree, NetworkInterruption, links_offline
 from ota.package_release import INCLUDE, REQUIRED
 
 CONTRACT = "ota/deploy.json"
@@ -105,7 +105,7 @@ def matches(path, item):
 
 def git_environment(config):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+           "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
     # Credentials stay out of command lines, files and exception output.
     if config.get("github_token"):
         count = int(env.get("GIT_CONFIG_COUNT", "0"))
@@ -117,9 +117,18 @@ def git_environment(config):
 
 
 def git(directory, config, *args, input=None):
-    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true",
-                           "-C", str(directory), *args], env=git_environment(config), input=input,
-                          check=True, capture_output=True, text=True, timeout=1800).stdout.strip()
+    try:
+        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true",
+                              "-C", str(directory), *args], env=git_environment(config), input=input,
+                              check=True, capture_output=True, text=True, timeout=1800).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        # Never persist stderr: it may contain credentials/URLs. No blanket git retries.
+        diagnostics = (error.stderr or "").lower()
+        if links_offline() and any(text in diagnostics for text in (
+                "could not resolve host", "network is unreachable", "couldn't connect to server",
+                "failed to connect", "connection reset", "connection timed out", "recv failure", "early eof")):
+            raise NetworkInterruption("Git transfer failed with all network links down") from None
+        raise
 
 
 def checkout(target, config, commit):
@@ -351,6 +360,8 @@ def obtain_wheel(agent, app, item):
             output.write(chunk)
         output.flush()
         os.fsync(output.fileno())
+    if total < item["size"] and links_offline():
+        raise NetworkInterruption("Wheel transfer truncated with all network links down")
     if not matches(temporary, item):
         raise ValueError("Wheel integrity check failed")
     os.replace(temporary, wheel)
