@@ -548,11 +548,12 @@ class Agent:
             data = json.loads(row["data"])
             identity = self.identity()
             boot = host_boot_id()
-            if ("error" not in data and data.get("host_boot_id") and boot
-                    and data["host_boot_id"] != boot):
-                # A reboot is evidence of interruption, not of a safe-to-retry cause.
-                data["retry_reason"] = None
+            if data.get("host_boot_id") and boot and data["host_boot_id"] != boot:
                 data["recovered_boot_id"] = boot
+            # Any unfinished checkpoint proves another unexplained interruption,
+            # even if its original failure was confirmed network loss. Preserve
+            # that error/audit, but require explicit retry for this interrupted work.
+            data["retry_reason"] = None
             data.setdefault("error", "InterruptedUpdate")
             if row["phase"] in ("preparing", "prepared"):
                 data.update(rollback="not_needed", service_healthy=False)
