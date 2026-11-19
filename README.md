@@ -1,17 +1,24 @@
 # 人臉辨識系統操作手冊
 
+本次正式目標為 **v1.5.3**，僅更新文件以驗證自動更新；程式、模型、依賴、部署清單及遷移均與 v1.5.2 相同。正式機維持 production，支援所有專案（包含 jenyi-xg）。發布成功與現場驗收分別記錄，不預先宣稱 v1.5.3 已在現場通過。
+
+- [正式機完整安裝與驗收步驟](PRODUCTION_OTA_SETUP.md)：既有機接入、新機初裝、進度及排錯。current 套件不一定包含這份額外文件，也可閱讀[本版線上教學](https://github.com/yangtandev/facial_recognition/blob/v1.5.3/PRODUCTION_OTA_SETUP.md)。
+- [v1.5.3 自動更新驗證](#ota-v153-auto)：現場只讀狀態，不跑 setup、git pull 或重啟 poll。
+- 已接入主機的日常檢查請直接使用[第 7.1 節](#ota-check)的 current 工具。原專案 install.sh 可能仍是舊版，即使 app 已更新，也可能忽略 OTA 參數而進入完整安裝精靈。
+- 第 2.3、5.6～5.11、8.1、8.3～8.6 節保留歷史流程及實測證據；舊版號、PID、路徑與舊命令不作本次現場操作指令。現行流程以第 2～4、5.12、7 節及正式機教學為準。
+
 - [開發機](#development-host)：開發、測試、封裝及發布。
 - [測試機／正式機](#field-host)：首次安裝與既有主機設定。
-- [首次正式版尚未發布時的新機初裝](#initial-acceptance)：固定來源驗收；已正常啟動者由第 6 步繼續。
+- [歷史：首個正式版前的新機初裝](#initial-acceptance)：保留舊證據，現行新機依第 2.1～2.2 節。
 - [一鍵環境檢查](#host-preflight)、[一鍵 OTA 驗收](#ota-check)：免逐台手動判讀多個指令。
 - [Ubuntu 22.04 並裝 Python 3.12](#python312-on-jammy)、[Qt 桌面連線修復](#qt-display)：保留原環境，依維護許可處理。
 - [舊工具替代驗收](#installed-check)、[準備中與查詢排錯](#ota-progress)：不必重裝辨識程式。
 - [SMTP 設定](#smtp)：自動寫入主機 ID、角色與通知設定。
 - [首次接入 OTA](#ota-enrollment)：一次指令自動準備、驗收及啟用。
 - [多台主機共用設定](#fleet-profile)：匯出私有部署設定，省去逐台輸入帳密。
-- [本次 v1.5.0-rc.1 驗收指令](#ota-v150-rc1)、[一台測試機＋一台正式機的 OTA 測試步驟](#two-host-ota)：測試機收 RC／正式版，正式機只收正式版。
+- [歷史：v1.5.0-rc.1 驗收](#ota-v150-rc1)、[兩機測試步驟](#two-host-ota)：保留當時選版與驗收證據。
 - [正式機實測略過 v1.5.0-rc.1](#production-skip-v150-rc1)：查到 RC 仍保留原正式版本，通過後才安排正式版放行。
-- [本次 v1.5.0 正式版驗收](#ota-v150-stable)：測試機由 RC 更新；正式機從待命自動首次安裝。
+- [歷史：v1.5.0 正式版驗收](#ota-v150-stable)：測試機由 RC 更新；正式機從待命自動首次安裝。
 - [Tag-only 啟動失敗回滾驗收](#tag-rollback-test)：測試機實際回滾，正式機略過故障 RC；含回滾後檢查與通知判準。
 - [運作範例](#runtime-flow)、[發布更新](#release)、[故障處理](#operations)、[驗收方法](#acceptance)。
 - [主管工作紀錄](OTA_TEST_RECORD.md)：本輪實測流程、成功依據與尚未演練項目。
@@ -33,7 +40,7 @@
 
 本版移除專案白名單：同一 repo 的已放行正式 tag 適用所有專案（包含 jenyi-xg），不再依 API 主機名稱篩選。Python／CPU、部署契約、模型、依賴及設定遷移檢查仍保留；各機沿用自己的 API、地點、相機、UUID 與資料。專案名稱仍用於通知及現場資訊。
 
-這項變更尚須發布與現場部署才會生效。新清單固定保留 `projects: ["*"]` 供舊 tag-only agent 使用；新版 agent 則忽略舊清單的 `projects` 限制。舊 agent 若要接收清單仍只列 demosite 的舊 tag，須先用已發布的新版工具執行 `--ota-setup` 維護獨立 agent；只修改開發端檔案或只更新 app 不會替換現場獨立 agent。不修改已發布的 tag；以下歷史驗收中的 demosite 限制僅描述當時版本。
+全專案清單已隨 v1.5.2 正式 tag 發布；gini01-NUC13ANHi5 已回報該版接入與 15 秒技術驗收通過，人工業務驗收另計。新清單固定保留 `projects: ["*"]` 供舊 tag-only agent 使用；新版 agent 則忽略舊清單的 `projects` 限制。舊 agent 若要接收清單仍只列 demosite 的舊 tag，須先用已發布的新版工具執行 `--ota-setup` 維護獨立 agent；只修改開發端檔案或只更新 app 不會替換現場獨立 agent。不修改已發布的 tag；以下歷史驗收中的 demosite 限制僅描述當時版本。
 
 <a id="development-host"></a>
 
@@ -92,68 +99,51 @@
 
 <a id="host-preflight"></a>
 
-### 2.1 下載工具與環境檢查（尚不安裝辨識服務）
+### 2.1 下載工具與環境檢查（全新主機）
 
-1. 在新主機的桌面終端，以日後運行服務的使用者操作；不要用 root 或 sudo bash install.sh。新部署建議 Ubuntu 24.04、Python 3.12、x86_64；仍須以實際 tag 部署清單的需求為準。
-2. 尚無專案目錄時才執行以下指令；已有目錄就直接 cd，不要刪除重裝。私有 repo 在 Git 提示時使用有權限的唯讀 PAT；不要將 token 寫進 URL／指令或貼到對話。
+在日後執行服務的桌面帳號操作，不以 root 安裝。建議 Ubuntu 24.04／Python 3.12／x86_64；Ubuntu 22.04 先依第 2.4 節並裝 Python 3.12。已有專案或 config 的主機使用第 4.1 節，不刪除重裝。
 
-   ```bash
-   sudo apt update
-   sudo apt install -y git python3-venv pciutils
-   cd "$HOME"
-   git clone --branch develop-v1.0.0 https://github.com/yangtandev/facial_recognition.git
-   cd "$HOME/facial_recognition"
-   bash install.sh --preflight
-   ```
+以下僅適用沒有 `$HOME/facial_recognition` 目錄的新主機；固定使用已發布 v1.5.2 初裝來源，後續由 OTA 自行升到 v1.5.3。兩版執行碼、模型及依賴相同。
 
-3. --preflight 自動列出使用者、家目錄、OS、Python、CPU 架構、可用磁碟、GPU 與是否已有 config；不安裝套件、不改 JSON、不切換／重啟服務、不寄信。result=info 是資訊盤點，不代表已驗證 Release／網路／相機／venv。
-4. config_exists=true：停止完整安裝，改用[第 3、4 節](#smtp)。若是重做失敗的初次安裝，也先排查，不刪 config 來強行重跑。
-5. 這裡取得開發分支只為使用工具，尚未部署 app；正式營運使用下節已放行版本。首次正式版尚未發布、管理者要先在新機驗證初裝時，依[第 2.3 節](#initial-acceptance)固定指定來源，不直接安裝隨時變動的分支，也不把正式機改成 test 來接收 RC。
+```bash
+sudo apt update &&
+sudo apt install -y git git-lfs python3-venv pciutils
+test ! -e "$HOME/facial_recognition" &&
+git clone --branch v1.5.2 --single-branch https://github.com/yangtandev/facial_recognition.git "$HOME/facial_recognition" &&
+cd "$HOME/facial_recognition" &&
+test "$(git rev-parse HEAD)" = "736968aeb453298f443724d8dfe684c4170b62a5" &&
+bash install.sh --preflight
+```
 
-### 2.2 安裝已放行版本
+私有 repo 使用有權限的唯讀憑證，不把 token 放進 URL／指令或對話。preflight 僅盤點系統、Python、架構、磁碟與工具，不代表部署或網路驗收通過。config_exists 必須 false；錯誤即停止。
 
-1. 管理者先確認已放行的 Git tag 含 ota/deploy.json、適用該專案，且 Python minor／架構相符。舊流程已驗收的 v1.4.0 是既有兩機的正常基準；它沒有新部署契約，不能當作新 tag-only OTA 候選。新 tag 及其他專案／環境仍須另驗。正式機僅使用正式版，測試機才使用 RC。
-2. 全新主機、尚無 config 時才切換指定 tag 並安裝；先將 vX.Y.Z 換成實際已放行、帶部署契約的正式 tag。出現本機修改衝突就停止，不強制覆蓋：
+### 2.2 全新主機初裝，再接入 OTA
 
-   ```bash
-   cd "$HOME/facial_recognition"
-   FACIAL_INSTALL_VERSION=vX.Y.Z
-   git fetch origin tag "$FACIAL_INSTALL_VERSION" &&
-   git show "$FACIAL_INSTALL_VERSION:ota/deploy.json" >/dev/null &&
-   git switch --detach "$FACIAL_INSTALL_VERSION" &&
-   bash install.sh --preflight &&
-   bash install.sh
-   ```
+僅在第 2.1 節固定來源、尚無 config 的專案中執行完整安裝：
 
-3. 精靈初期：正式機填 production，測試機填 test；repo 填 yangtandev/facial_recognition，輸入 GitHub 唯讀 token、SMTP 與管理員信箱，測試信選 y。主機 UUID 與相關 JSON 自動寫入，不需抄寫 device_id／hash。
-4. 輸入這台自己的伺服器、照片路徑、API、location ID 與攝影機 RTSP；不可複製另一地點的 config。其餘系統套件、模型、venv、JSON、SSH 金鑰與服務由 install.sh 處理。現有完整安裝仍從 requirements.txt 解析相依，可能下載 CUDA 依賴；不等於已安裝 Release 的 CPU 離線環境，最後仍須接入 OTA 並驗收。
-5. 安裝完成先檢查現有桌面及辨識服務；Qt 連線問題依[第 7.4 節](#qt-display)處理，可只重啟辨識服務，不必一律重開主機。若系統／驅動維護確需整機重開，另排維護時段執行 `sudo reboot`，之後登入原使用者桌面／AnyDesk。
-6. 在原桌面帳號確認辨識畫面、真人辨識、語音、相機、MQTT 與建檔照同步，再查原服務：
+```bash
+cd "$HOME/facial_recognition" &&
+test ! -e config.json &&
+test ! -L config.json &&
+bash install.sh
+```
 
-   ```bash
-   cd "$HOME/facial_recognition"
-   systemctl --user status facial_recognition.service --no-pager
-   journalctl --user -u facial_recognition.service -n 100 --no-pager
-   ```
+1. 角色選 production，repo 填 yangtandev/facial_recognition，輸入 GitHub 唯讀 token、SMTP 與管理員信箱，選 y 測信並確認實際收到。
+2. 輸入這台自己的照片來源伺服器、API、location ID、照片路徑及 IN／OUT RTSP。jenyi-xg 不沿用不相符的 demosite 預設值；不可複製另一台 config。
+3. 完整安裝會安裝系統套件、模型及 requirements，可能下載 CUDA 依賴；不等同 OTA 鎖定 CPU 環境。先確認桌面、相機、辨識、語音與同步正常。
 
-7. 使用本版 OTA 工具接入，沿用已填的設定；正式機先啟用輪詢與通知。沒有適用正式版時維持待命；已有適用正式版時，輪詢後就會準備、備份、短暫切換辨識並驗收，啟用前須確認維護許可。若 tag 內工具較舊，先依[第 4.1 節](#ota-enrollment)更新工具。正常情況不用手填 baseline 路徑或 enable：
+```bash
+systemctl --user status facial_recognition.service --no-pager
+journalctl --user -u facial_recognition.service -n 100 --no-pager
+```
 
-   ```bash
-   bash install.sh --ota-setup
-   bash install.sh --ota-check --expect-role production
-   ```
-
-8. 測試機將 --expect-role production 改為 --expect-role test；需確認某個版本時，加 --expect-version v1.4.0（改成實際目標）。寫入 SMTP 或 git pull 完成，都不代表 OTA 已安裝成功。
-9. 接入／更新完成後，執行[第 7.1 節](#ota-check)的即時驗收與業務實測。重開機恢復屬另一項演練，僅於另行核准的維護時段進行；未演練不能記為已通過。日常新版發布後主機自行更新，不再逐台 pull 或重跑完整安裝。
-
-- 已有 config.json 時，完整安裝會拒絕執行，避免覆蓋現場設定；改用下節。
-- 不用 setting/build_config.py 遷移舊設定，避免遺失未知欄位。
+Qt 桌面問題依第 7.4 節排查，不一律重開整台主機。確需重開機時另排維護時間並登入原使用者桌面。接著依第 4.1 節接入，完成第 7.1 節即時診斷與人工業務驗收；完整安裝成功不等於 OTA 已納管。已有 config 的主機不使用 setting/build_config.py 遷移，避免遺失未知欄位。
 
 <a id="initial-acceptance"></a>
 
-### 2.3 首次正式版尚未發布：新機先做初裝驗收
+### 2.3 歷史：首次正式版尚未發布時的初裝驗收
 
-- 本節保留首個正式版前的初裝流程；本輪 demosite 已有 v1.4.0 正式版，新機優先依第 2.2 節。其他尚無適用正式版的專案，仍可依此流程先驗收與待命。
+- 本節只保留當時首個正式版前的證據。現在已有全專案正式版；新機依第 2.1～2.2 節，既有機依第 4.1 節，不再使用下列歷史來源初裝。
 - 適用全新、尚無 config 的待驗收主機；不代表已放行正式營運。本節固定來源為 c831bbdc434a328caf12d09fd1ccc70104a565ea，包含新版安裝與檢查工具，但不是已發布正式套件。
 - production 是 OTA 選版角色，不會阻止管理者透過 install.sh 人工安裝指定來源；人工初裝與 OTA 接入是兩個階段。來源版缺少 BUILD_INFO.json 時，health 的 version／build_id 可為 unknown，不能當作已安裝某個 Release。
 - 已完成以下第 5 步、辨識正常啟動者，直接從第 6 步繼續；不要重新 clone、切換程式或重跑完整安裝。
@@ -243,7 +233,7 @@
 
 ### 2.4 Ubuntu 22.04：並裝 Python 3.12，不替換原 3.10
 
-- Ubuntu 22.04／Python 3.10 可運行 OTA agent，但 v1.4.0 更新包需要 Python 3.12、x86_64。OTA 只選已安裝的相符 Python，不會代裝系統 Python。
+- Ubuntu 22.04／Python 3.10 可運行 OTA agent，但本次 v1.5.3 與既有 v1.5.2 應用程式需要 Python 3.12、x86_64。OTA 只選已安裝的相符 Python，不會代裝系統 Python。
 - 此處使用第三方 [deadsnakes PPA](https://launchpad.net/~deadsnakes/+archive/ubuntu/ppa)，須納入系統套件維護。先記錄原辨識程序，再模擬安裝；若有移除套件或升級既有關鍵套件，先停下審閱。
 
 ```bash
@@ -277,36 +267,31 @@ systemctl --user show facial_recognition.service -p MainPID -p NRestarts
 
 ### 3.1 修改設定或先測試 SMTP
 
-1. 使用本版 ota/ 與 install.sh，在原專案執行：
+已納管主機從 current 執行，明確指定原專案，避開舊版 install.sh：
 
-   ```bash
-   cd "$HOME/facial_recognition"
-   bash install.sh --ota-config-only
-   ```
+```bash
+cd "$HOME/.local/share/facial-ota/current" &&
+python3 -m ota.configure --project "$HOME/facial_recognition"
+```
 
-2. 不用手動停止服務；有 OTA 作業進行時，精靈會等待安全時機再保存。此模式不執行 apt、不改辨識 config.json、不切換版本。
-3. Enter 沿用既有值；UUID、路徑及未知欄位保留。敏感值不顯示；要清空既有 token／帳密時，直接編輯實際設定檔。
-4. 精靈自動找到已安裝的 state_dir/agent.json；尚未接入則寫入 ota/agent.local.json。權限為 600，舊值保存為同目錄的 *.before-smtp.local.json。
-5. 新版 poll／notify 每輪重新讀取設定，SMTP／GitHub token 改好後不用重啟；生效需等下一輪。舊版 agent 先執行一次 --ota-setup 更新工具。
-6. 首次尚未接入者繼續第 4 節。需要自訂設定位置時：
+尚無 current 的首次接入／待命主機，先依第 4.1 節取得獨立工具，再在該工具目錄執行相同 configure 命令。正式機保持 production。Enter 沿用既有值、保留 UUID；精靈自動定位已安裝的 state_dir/agent.json，否則寫原專案 ota/agent.local.json。設定權限為 600，舊值備份至同目錄 *.before-smtp.local.json。
 
-   ```bash
-   python3 -m ota.configure --project "$HOME/facial_recognition" --config /absolute/path/agent.json
-   ```
+此模式不執行 apt、不重寫辨識 config、不切換 app。有 OTA／寄信作業時等待安全時機才保存。私有 repo 填唯讀 token；Git clone 驗證成功不代表 agent 已有 token。不要輸出整份設定或在 shell 放入帳密。
 
-#### 只補 GitHub token，或想立即重查
+新版 poll／notify 每輪重讀設定，不需重啟；已開始的等待會先走完。需要自訂設定檔時加 `--config /absolute/path/agent.json`。舊 agent 本體仍須在安全時機依第 4.1 節維護。
 
-- 執行 `bash install.sh --ota-config-only`，角色保留 production／test、repo 保留原值，只在 token 欄輸入唯讀 PAT；其餘按 Enter 保留，無需測 SMTP 時選 N。精靈會定位已安裝的 `state_dir/agent.json`，不要只改已不使用的原專案副本。
-- Git clone 登入成功不代表 OTA agent 已有 token。token 不貼到對話、不寫入 URL／shell 指令，也不輸出整份設定 JSON。
-- 新版 agent 下輪會讀新設定，但不會中斷已開始的等待。確認 `--ota-status` 沒有進行中的更新／接入，且允許立即派工後，才可只重啟 poll；這可能立即觸發適用新版的準備與切換。
+#### 只補 token，或人工要求立即重查
+
+在上述精靈只修改 token，其他按 Enter 保留，不需測 SMTP 時選 N。一般等待下輪即可。僅在確認沒有進行中的更新／setup、且允許立即切換時，才可人工重啟 poll；驗證自動更新時不使用這一步。
 
 ```bash
 systemctl --user restart facial-ota-poll.service
-bash install.sh --ota-status
+cd "$HOME/.local/share/facial-ota/current" &&
+python3 -m ota.setup --status --project "$HOME/facial_recognition"
 journalctl --user -u facial-ota-poll.service -u facial-ota-setup.service --since "5 minutes ago" -n 80 --no-pager
 ```
 
-成功查詢看 `last_poll.query_ok=true`。仍為 null 時依[第 7.5 節](#ota-progress)排查，不能直接認定是缺 token。
+沒有 current 時，在獨立工具目錄查 status。成功查詢看 last_poll.query_ok=true 與 checked_at；null 或 query_failed 依第 7.5 節排查，不直接認定缺 token。
 
 ### 3.2 輸入欄位與設定檔
 
@@ -336,53 +321,68 @@ journalctl --user -u facial-ota-poll.service -u facial-ota-setup.service --since
 1. 在一台已設定好的主機，匯出共用部署設定：
 
    ```bash
-   python3 -m ota.configure --export-profile "$HOME/facial-ota-profile.local.json"
+   cd "$HOME/.local/share/facial-ota/current" &&
+   python3 -m ota.configure --project "$HOME/facial_recognition" --export-profile "$HOME/facial-ota-profile.local.json"
    ```
 
 2. 檔案只含角色、repo、GitHub token 與 SMTP；不含 UUID、主機路徑或辨識 config。檔案含帳密、權限 600，請用安全檔案傳送方式提供給其他主機，不加入 Git。
-3. 其他主機保留自己的 config.json，取得新版 ota/、install.sh 與該部署設定檔後執行：
+3. 其他主機保留自己的 config.json，依第 4.1 節取得獨立工具與該私有設定檔後，在該工具目錄執行：
 
    ```bash
-   cd "$HOME/facial_recognition"
-   bash install.sh --ota-setup --profile "$HOME/facial-ota-profile.local.json" --role production
+   cd "$FACIAL_OTA_TOOLS" &&
+   python3 -m ota.setup --project "$HOME/facial_recognition" --profile "$HOME/facial-ota-profile.local.json" --role production
    ```
 
 4. 測試機改用 --role test。此模式不再詢問 SMTP；每台自動產生不同 UUID、依自己 config 查專案與地點。已有主機設定優先保留，共用檔只補缺少的值；明確指定的 role 會套用。
-5. 日後改帳密用 --ota-config-only；不用重新產生 UUID 或重新部署辨識程式。匯出設定只是省輸入，不會替每台機器開放遠端登入或自動傳送檔案。
+5. 日後改帳密依第 3.1 節執行 configure，不用重新產生 UUID 或重新部署辨識程式。匯出設定只是省輸入，不會替每台機器開放遠端登入或自動傳送檔案。尚無 current 的待命主機可在第 4.1 節工具目錄執行 export-profile，仍須明確指定 --project。
 
 <a id="ota-enrollment"></a>
 
 ## 4. 首次接入 OTA：一次指令
 
-### 4.1 現場需要做的事
+### 4.1 現場接入／獨立 agent 維護
 
-1. 確認原 facial_recognition.service 正在運作，該服務使用這台自己的 config.json。安排可接受短暫切換的維護時段。
-2. 將本版 ota/ 與 install.sh 提供至原專案；不用覆寫 main.py、config 或 venv。只有 AnyDesk 時可安全傳送檔案；原專案有 Git 的主機，在管理者已將本版工具提交推送後，可用以下指令先備份，再只取出工具（不切換 app、不做 git pull）：
+先依[正式機教學第 2 節](PRODUCTION_OTA_SETUP.md#2-既有正式機檢查與備份)核對原服務、Python 3.12／x86_64、現場 config 與備份，安排可接受短暫切換的維護時間。
 
-   ```bash
-   cd "$HOME/facial_recognition"
-   FACIAL_OTA_TOOLS_COMMIT=REPLACE_WITH_APPROVED_40_HEX_COMMIT
-   [[ "$FACIAL_OTA_TOOLS_COMMIT" =~ ^[0-9a-f]{40}$ ]] &&
-   FACIAL_OTA_TOOLS_BACKUP=$(mktemp -d "$HOME/facial-ota-tools.XXXXXX") &&
-   cp -a ota install.sh "$FACIAL_OTA_TOOLS_BACKUP/" &&
-   git fetch origin "$FACIAL_OTA_TOOLS_COMMIT" &&
-   test "$(git rev-parse FETCH_HEAD)" = "$FACIAL_OTA_TOOLS_COMMIT" &&
-   git archive --format=tar --output="$FACIAL_OTA_TOOLS_BACKUP/tools.tar" "$FACIAL_OTA_TOOLS_COMMIT" -- ota install.sh &&
-   tar -xf "$FACIAL_OTA_TOOLS_BACKUP/tools.tar" -C "$PWD"
-   ```
+下面固定取得已驗證 v1.5.2 的 ota/ 工具，與本次 v1.5.3 執行碼相同；不改原專案分支、程式、venv 或 install.sh。所有命令在同一個終端，原專案不需有 Git 資料，但主機需有 Git。
 
-   先將佔位值換成實際已審閱並推送的工具 commit；尚未提交／推送的改版無法由 Git 取得，先完成開發端前置。一般分支更新用第 6.4 節 Git pull 流程，舊 v1.4.0 工具沒有新功能。備份目錄包含本機 OTA 帳密，請保留其私有權限、不上傳 Git；解壓不覆蓋未追蹤的 agent.local.json。固定來源／detached HEAD 的主機也不需切換原辨識程式。
-3. 正式機不用先有正式 tag；它先進入 waiting_release（沿用既有 checkpoint 名稱），查 Git tags、跳過 RC，沒有可部署正式 tag 是正常待命。測試機第一次建立基準需適用且帶 ota/deploy.json 的 RC／正式 tag；歷史無契約 tag 會略過。
-4. 已完成 SMTP 設定者只需執行：
+```bash
+FACIAL_PROJECT="$HOME/facial_recognition"
+umask 077
+FACIAL_OTA_TOOLS=$(mktemp -d "$HOME/facial-ota-tools.XXXXXX") &&
+git -C "$FACIAL_OTA_TOOLS" init --quiet &&
+git -C "$FACIAL_OTA_TOOLS" remote add origin https://github.com/yangtandev/facial_recognition.git &&
+git -C "$FACIAL_OTA_TOOLS" fetch --depth=1 origin tag v1.5.2 &&
+test "$(git -C "$FACIAL_OTA_TOOLS" rev-parse 'v1.5.2^{commit}')" = "736968aeb453298f443724d8dfe684c4170b62a5" &&
+git -C "$FACIAL_OTA_TOOLS" archive --format=tar --output="$FACIAL_OTA_TOOLS/tools.tar" v1.5.2 -- ota &&
+tar -xf "$FACIAL_OTA_TOOLS/tools.tar" -C "$FACIAL_OTA_TOOLS" &&
+cd "$FACIAL_OTA_TOOLS" &&
+python3 -m ota.diagnostics preflight --project "$FACIAL_PROJECT"
+```
 
-   ```bash
-   cd "$HOME/facial_recognition"
-   bash install.sh --ota-setup
-   ```
+取得工具失敗即停止。接著檢查既有作業：
 
-5. 尚未設定者會先進入精靈；已設定者直接沿用，不重填帳密。多台主機可用上節 profile。
-6. 正式機顯示 waiting_release／「輪詢與通知已啟用」即完成待命接入，不會替換原服務；通常下一輪才出現 last_poll。測試機建立套件基準後顯示 complete。兩者皆需確認原辨識／MQTT 持續正常。
-7. 用[第 7.1 節](#ota-check)的一鍵驗收確認程序與三個服務；例如測試機執行 bash install.sh --ota-check --expect-role test。
+```bash
+python3 -m ota.setup --status --project "$FACIAL_PROJECT"
+```
+
+尚未設定 OTA 可繼續設定；有進行中作業先等待，failed／rollback_failed／blocked=true 先排查。正式機首次設定或需調整角色／帳密時執行，已有正確值按 Enter 保留：
+
+```bash
+python3 -m ota.configure --project "$FACIAL_PROJECT" --role production
+```
+
+確認管理員收到測試信後接入：
+
+```bash
+python3 -m ota.setup --project "$FACIAL_PROJECT"
+```
+
+測試機設定角色時改為 `--role test`；不把正式機改成 test。已有完整設定可略過 configure，UUID 與資料仍沿用該台。多台可依第 3.3 節匯入 profile。
+
+首次正式機先啟用輪詢與通知，沒有可部署正式 tag 時 waiting_release；已有適用正式 tag 就可能立即準備、切換並驗收，不保證只待命。測試機可接收 RC／正式版。工具維護的 agent_upgrade 不等於 app 已升級。狀態完成後依第 7.1 節驗收。
+
+app OTA 不會更新原專案 install.sh 或替換獨立 agent；不要因 app 版號正確，就在未核對的原專案腳本上執行 OTA 參數。若出現 sudo／伺服器 IP 安裝提示，按 Ctrl+C 中止。
 
 ### 4.2 程式自動完成的步驟
 
@@ -409,7 +409,8 @@ journalctl --user -u facial-ota-poll.service -u facial-ota-setup.service --since
 - 查結果與日誌：
 
    ```bash
-   bash install.sh --ota-status
+   cd "$FACIAL_OTA_TOOLS" &&
+   python3 -m ota.setup --status --project "$HOME/facial_recognition"
    journalctl --user -u facial-ota-setup.service -n 100 --no-pager
    ```
 
@@ -419,7 +420,7 @@ journalctl --user -u facial-ota-poll.service -u facial-ota-setup.service --since
 
 ### 5.1 RC 到正式版
 
-本次是一台測試機 T、一台正式機 P，已知正常基準為 v1.4.0。下表的 vX.Y.Z 是待核定的新目標版號，不是可直接執行的版本：
+以下用測試機 T 與正式機 P 說明一般規則；原正式基準以當下實際版本為準。下表的 vX.Y.Z 是待核定的新目標版號，不是可直接執行的版本：
 
 | 發布動作 | 測試機 T（test） | 正式機 P（production） |
 | --- | --- | --- |
@@ -497,7 +498,9 @@ journalctl --user -u facial-ota-poll.service -u facial-ota-setup.service --since
 
 <a id="two-host-ota"></a>
 
-### 5.6 一台測試機＋一台正式機：分機 OTA 測試步驟
+### 5.6 歷史：一台測試機＋一台正式機測試步驟
+
+> 第 5.6～5.11 節保留當時版本、路徑與驗收紀錄，不是本次 v1.5.3 的操作清單。舊腳本可能忽略 OTA 參數；現行指令依第 4.1、5.12、7.1 節。
 
 | 主機 | 桌面登入帳號／名稱 | 角色 | 自動安裝的來源 |
 | --- | --- | --- | --- |
@@ -844,6 +847,33 @@ v1.5.1 由上述正常 RC.2 晉升，僅更新發布與操作文件；不晉升�
 
 本段記錄已完成的候選驗收與正式機 RC 隔離，並提供正式版操作流程；v1.5.1 的現場安裝與 agent 維護結果尚未回報，不以發布成功代替現場驗收。
 
+<a id="ota-v153-auto"></a>
+
+### 5.12 v1.5.3：正式機自動更新驗證
+
+v1.5.3 僅更新文件，執行碼、模型、requirements、部署清單與遷移完全沿用 v1.5.2；不夾帶未提交的斷網自動重試。推送正式 tag 對所有已接入且相容的專案放行，會短暫切換辨識服務。
+
+發布前已有使用者回報：gini01-NUC13ANHi5 完成 v1.5.2 首次接入（attempt=2cc470dc-d632-472d-ab0a-370944e0336f），commit=736968aeb453298f443724d8dfe684c4170b62a5、managed／setup complete、15 秒診斷 pass、三服務 active／enabled、camera_ok=true、pending=0、warnings=[]。這只證明 v1.5.2 技術驗收；真人業務與 v1.5.3 自動更新尚待現場回報。
+
+1. 現場先記錄原版本、commit、latest_update 與程序：
+
+   ```bash
+   cd "$HOME/.local/share/facial-ota/current" &&
+   python3 -m ota.setup --status --project "$HOME/facial_recognition"
+   systemctl --user show facial_recognition.service -p MainPID -p NRestarts
+   ```
+
+2. 開發端依本次授權推送 v1.5.3 正式 tag。現場只讀狀態／日誌，不跑 setup、不 git pull、不重啟 poll，也不執行 retry，讓原背景輪詢自行完成。預設有 token 約每 300 秒、無 token 至少 1200 秒，另加 0～10 秒與作業時間。
+
+   ```bash
+   cd "$HOME/.local/share/facial-ota/current" &&
+   python3 -m ota.setup --status --project "$HOME/facial_recognition"
+   journalctl --user -u facial-ota-poll.service -u facial_recognition.service --since "30 minutes ago" -n 100 --no-pager
+   ```
+
+3. 等 selected_build.version=v1.5.3、該版更新 phase=success 後，以第 7.1 節診斷。對原 v1.5.2 主機核對 latest_update.from_version=v1.5.2、target_version=v1.5.3、phase=success，build ID 的 SHA 與開發端提供的正式 tag commit 一致，blocked=false。setup.target_version 可仍為首次接入的 v1.5.2，不因此重跑 setup。
+4. 即時診斷 pass 後，再實測兩路影像、真人 IN／OUT、方向、語音及建檔照／特徵同步，保存前後輸出與 attempt ID。發布成功不代替現場驗收；若先前版本本來就是 v1.5.3，不能用那次結果證明本輪從 v1.5.2 自動切換。
+
 <a id="release"></a>
 
 ## 6. 發布更新
@@ -859,20 +889,20 @@ v1.5.1 由上述正常 RC.2 晉升，僅更新發布與操作文件；不晉升�
 
 本版 updater 只查 Git tags，不要求 GitHub Release、附件或 flags。舊 v1.4.0 與故障 v1.4.1-rc.1 都沒有新契約，不會被新版 updater 當成可部署來源；已安裝的 v1.4.0 照常運行。
 
-部署來源必須追蹤 `ota/deploy.json`：含格式、專案、Python minor／CPU、config／data schema、預設設定、requirements 摘要、全部模型與完整 wheels 的大小／SHA256／名稱／版本。版號與 build ID 從 tag 及解析後 commit 產生，讓相同已測來源可晉升正式 tag。模型／data schema 不相容仍需明確遷移。
+部署來源必須追蹤 `ota/deploy.json`：含格式、全專案相容欄位 projects=["*"]、Python minor／CPU、config／data schema、預設設定、requirements 摘要、全部模型與完整 wheels 的大小／SHA256／名稱／版本。版號與 build ID 從 tag 及解析後 commit 產生，讓相同已測來源可晉升正式 tag。模型／data schema 不相容仍需明確遷移。
 
-在開發機用「已測完整 wheelhouse」產生清單；以下路徑是本輪既有材料，其他來源需自行換成實際已測路徑：
+依賴、模型、預設設定或部署目標變更時，在開發機用已測完整 wheelhouse 重建清單；先將 FACIAL_TESTED_WHEELHOUSE 設成真實目錄，再執行下列命令。此次 v1.5.3 純文件發布直接保留 v1.5.2 清單，不重建或重新解析依賴。
 
 ```bash
 python3 -m ota.tag_source \
-  --wheelhouse ota/dist/verify-v1.4.1-rc.1-l9lnyx3j/wheelhouse \
+  --wheelhouse "$FACIAL_TESTED_WHEELHOUSE" \
   --python 3.12 --architecture x86_64
 python3 -m unittest ota.test_ota ota.test_setup ota.test_diagnostics ota.test_tag_source -q
 bash -n install.sh
 git diff --check
 ```
 
-- 本輪沿用 77 個已測 wheels，包括 torch 2.2.2+cpu、torchvision 0.17.2+cpu；原始碼基底是正常 v1.4.0，並非故意啟動失敗的 RC worktree。
+- 本次沿用 v1.5.2 的 77 個已測 wheels，包括 torch 2.2.2+cpu、torchvision 0.17.2+cpu；不使用故意啟動失敗的 RC 來源。
 - format=1 的 requirements 僅接受 `套件==固定版本`、註解／空白與已鎖定的 `./other/*.whl`；遠端 URL、範圍、其他 pip 選項會在準備前拒絕。
 - 清單產生不解析／升級依賴。requirements、模型或 wheels 改動後重新產生，並重做相應驗證；將清單與所有應用程式變更一起審閱、提交。沒有 commit／push 授權時停在本機待審狀態。
 - 不再提供 `--projects` 白名單參數；清單自動寫入 `projects: ["*"]`，讓舊 tag-only agent 也可接收全專案版本。新版 agent 不要求這個舊欄位，也不拿它篩選專案。
@@ -886,7 +916,7 @@ git diff --check
 
 1. 依第 6.1 節確定目標版本與未使用的 RC 編號；審閱程式、部署清單與 RELEASE_NOTES，通過本機驗證後提交。
 2. 核對欲推送的 `vX.Y.Z-rc.N` tag 指向該固定 commit，再依授權推送**該單一 tag**。lightweight／annotated tag 均可；不移動或重用已推送 tag。
-3. 適用 test 主機查 tags 後自動安裝；production 按 tag 後綴略過 RC。不需要建立 Release 或上傳近 1 GB 包。
+3. 所有相容專案的 test 主機查 tags 後自動安裝；production 按 tag 後綴略過 RC。不需要建立 Release 或上傳近 1 GB 包。
 4. 核對 selected_build、latest_update、即時健康、真人辨識／進出方向／語音／建檔照同步。成功才算候選驗收；Git tag 推送成功不是現場成功證據。
 5. 正式放行前，比對已測 RC 與正式目標的執行碼、模型、requirements、完整部署清單及遷移：必須相同；純版本說明可另外審閱。程式、模型或依賴有變就重做 RC。
 6. 管理者核准後才推同目標的 `vX.Y.Z` 正式 tag；**推送正式 tag 本身就是 production 放行**，適用主機會自行更新。不要先推 tag 再等待 Release 發布。
@@ -895,49 +925,15 @@ git diff --check
 
 <a id="tag-only-migration"></a>
 
-### 6.4 從舊 Release updater 遷移：先 test
+### 6.4 從舊 Release updater 遷移與維護 agent
 
-應用程式 tag 不會自行替換獨立 poll 工具。先確認沒有 preparing／switching／validating／rolling_back 或未完成 setup；進行中的更新保留原作業。測試機先維護工具，正式機待 test 驗收後另行取得放行。
+先在 test 主機依第 4.1 節用固定已發布來源取得獨立工具、核對原服務健康與沒有進行中作業，再維護 agent。通過後才在 production 的維護時段套用相同流程，保持各機原角色／UUID／設定。
 
-1. **開發端前置**：經授權將已測的改版 commit／push 至 `develop-v1.0.0`，提供新版工具 commit SHA。只推工具所在分支不會觸發 app OTA；RC／正式 tag 另依發布授權處理。尚未 commit／push 時，測試機 git pull 拿不到新版；不能將舊 v1.4.0 commit 當成新版工具。
-2. 測試機以原桌面帳號確認基準、Git 分支與本機修改：
+不使用 git pull 整個現場專案、切換 app 分支或覆寫 config。新工具先在開發端測試並依授權發布固定來源；只推 branch commit 不觸發 app OTA。
 
-   ```bash
-   cd "$HOME/facial_recognition"
-   bash install.sh --ota-status
-   systemctl --user show facial_recognition.service -p MainPID -p NRestarts
-   git status --short
-   git branch --show-current
-   ```
+遷移後核對 discovery=tags、下一輪 last_poll.source=tags、query_ok=true、三服務 active／enabled、blocked=false 與即時健康。工具維護紀錄為 agent_upgrade，不能當作新 app 安裝成功。若已放行較新正式 tag，恢復輪詢後可能隨即更新 app，不保證保留原版本／PID。
 
-   本輪已回報基準為 v1.4.0、MainPID=68818、NRestarts=0、blocked=false；舊下載 failed 為終態，不需 retry。沒有進行中的 OTA／setup，且分支為 develop-v1.0.0、沒有待保留的本機修改時，才走下一步。detached HEAD、其他分支或本機修改先保留原狀，改用第 4.1 節固定 commit 只取工具流程，不強制 reset／checkout。
-3. 開發端確認新版已推送後，備份並以 Git pull 取得工具：
-
-   ```bash
-   cd "$HOME/facial_recognition" &&
-   FACIAL_OTA_TOOLS_BACKUP=$(mktemp -d "$HOME/facial-ota-tools.XXXXXX") &&
-   cp -a ota install.sh "$FACIAL_OTA_TOOLS_BACKUP/" &&
-   git pull --ff-only origin develop-v1.0.0 &&
-   git cat-file -e HEAD:ota/tag_source.py &&
-   git cat-file -e HEAD:ota/deploy.json &&
-   git rev-parse HEAD
-   ```
-
-   最後 SHA 應與開發端提供的工具 commit 相符；不符或任一步報錯就停止。private config／UUID／venv 不需重填或複製。Git 只更新專案來源，運行中的獨立 agent 還需要下一步維護。
-4. 維護並驗收測試機工具：
-
-   ```bash
-   cd "$HOME/facial_recognition"
-   bash install.sh --ota-setup &&
-   bash install.sh --ota-status &&
-   bash install.sh --ota-check --expect-role test --expect-version v1.4.0 --seconds 15
-   systemctl --user show facial_recognition.service -p MainPID -p NRestarts
-   ```
-
-   成功判準：setup.phase=complete、discovery=tags，新一輪 last_poll.source=tags／query_ok=true，仍是 v1.4.0、PID=68818、NRestarts=0、blocked=false，15 秒驗收 result=pass。last_poll 尚未刷新時等下一輪再查，不重啟進行中的作業。任何錯誤保留完整輸出。
-5. 工具維護會新增 operation=agent_upgrade 成功紀錄，不刪原失敗作業。測試機工具驗收後，接第 5.6 節新 RC tag 自動更新，再驗正式 tag；不是在現場以 git pull 手動替代每次 app OTA。正式機工具維護另依授權安排，角色保持 production。
-
-手動工具包只作無法使用 Git 時的替代交付，不是正常流程的必要步驟。本次優先採 Git，不需先手動儲存工具包／摘要；也不為舊 poll 額外發布 GitHub Release。
+只有下載舊工具或只更新 app 都不代表獨立 agent 已維護。舊 Release updater 不會因保留 Git tags 就自動支援新流程；正式機不得改成 test 來繞過選版。
 
 ### 6.5 GitHub Releases 已停用與清除
 
@@ -956,61 +952,49 @@ git diff --check
 
 <a id="ota-check"></a>
 
-#### 優先使用：一鍵驗收
+#### 優先使用：已安裝 current 的一鍵驗收
 
-取得含 ota/diagnostics.py 的新版工具後，在原專案以服務帳號執行；不需啟用 venv、不需 sudo。已發布的舊套件未必含這個新指令，不能只複製新版 install.sh 而漏掉 ota/。
+原專案 install.sh 不一定隨 app 更新，舊腳本可能忽略 --ota-status／--ota-check 而進入完整安裝。已納管主機統一從 current 直接呼叫工具；不需 venv、不需 sudo。
 
-以下是本輪兩機已完成 v1.5.0 更新後的 15 秒驗收命令；後續請將 v1.5.0 換成實際目標。最近一次更新失敗後的回滾驗收另見第 8.6 節。
-
-正式機：
-
-```bash
-cd "$HOME/facial_recognition"
-bash install.sh --ota-check --expect-role production --expect-version v1.5.0 --seconds 15
-```
-
-測試機（原專案工具已更新時）：
-
-```bash
-cd "$HOME/facial_recognition"
-bash install.sh --ota-check --expect-role test --expect-version v1.5.0 --seconds 15
-```
-
-- 尚在 waiting_release 的正式機只用 `--ota-check --expect-role production`，不能指定尚未安裝的版本。不指定版本時核對目前選中套件，不表示它是 GitHub 最新發布版。
-- 自動定位 agent 設定與 health port，唯讀查本機資料庫、setup 完成與最近成功紀錄、blocked、版本／build ID／PID、三服務 active／enabled、即時核心及 MQTT／同步健康，預設間隔 5 秒取兩次樣本，確認 boot ID／PID／重啟數穩定且必要計數增加。
-- 觀察時間可用 --seconds 15（允許 1～30 秒）；白話就是「先檢查一次，等 15 秒再檢查一次」，確認兩次版本相同、程式未重啟、處理工作有進度，且核心／同步健康。並非每秒持續監測，也不取代接入／更新時的 60 秒穩定驗收。
-- result=pass：上述自動檢查通過，仍須真人辨識、進出方向、語音與實際建檔照同步實測。
-- result=warning：核心驗收通過，但觀察期間曾無相機新影像或有待寄通知。相機無影像不判 OTA 失敗、不回退；需排查設備／網路或待寄異常。
-- result=waiting_release：原辨識程序及三服務穩定、OTA 已啟用，尚未安裝首個正式套件。此時只核對原服務路徑／PID／重啟數，不宣稱 Release 或功能健康驗收通過，不能加 --expect-version。看 last_poll.query_ok、checked_at、rc_skipped 確認真的查到並跳過 RC；warnings 會指出尚未查詢成功、首次正式版失敗或有待寄通知。
-- result=fail：尚未接入、角色／版本不符、最近更新失敗、服務未啟動／未設開機啟用、核心／MQTT／計數異常等，不能宣稱安裝成功。按 reason、下方指令及日誌排查；更新正在進行或尚在啟動時，等完成再查。
-- pass／warning／waiting_release 結束碼 0，fail 為 1；0 只表示該狀態檢查通過，不能一概當作正式套件健康。完整結果另看 result 與 warnings。檢查不重啟／更新／回退、不寄信、不修改 JSON 或 OTA 紀錄；不會印 token／SMTP 密碼。
-
-<a id="installed-check"></a>
-
-#### 原專案 install.sh 太舊：改用已安裝套件的驗收工具
-
-若出現用法訊息、不支援 `--ota-check`，但已納管的 current 套件包含 `ota/diagnostics.py`，可直接使用下列唯讀替代指令，不必重裝、切換版本或先維護更新器：
+以下以本次正式目標 v1.5.3 為例。更新進行中先只查 status，等 success 後再執行指定版本診斷：
 
 ```bash
 cd "$HOME/.local/share/facial-ota/current" &&
-python3 -m ota.diagnostics check \
-  --project "$HOME/facial_recognition" \
-  --expect-role test \
-  --expect-version v1.4.0 \
-  --seconds 15
+python3 -m ota.setup --status --project "$HOME/facial_recognition" &&
+python3 -m ota.diagnostics check --project "$HOME/facial_recognition" --expect-role production --expect-version v1.5.3 --seconds 15
 ```
 
-正式機改為 `--expect-role production`。`--project` 必須是原共享設定所在目錄，不是 current 的版本目錄；以上使用預設路徑，自訂 state_dir／shared_dir 時換成實際位置。此工具只需 Python 3.10+，不需啟用 app venv。
+測試機改 --expect-role test、--expect-version 使用其實際核准目標。--project 指向原共享設定目錄，不是 current；自訂 state_dir／shared_dir 時替換實際路徑。檢查工具需要系統 Python 3.10+，app 另需 Python 3.12／x86_64。
 
-current 不存在或不含 diagnostics 時，不可偽造 symlink 來通過驗收；改依[第 4.1 節](#ota-enrollment)更新已核准的 `ota/` 與 `install.sh`。一般 app OTA 不會自動替換原專案工具或獨立 updater；需維護 updater 本體時，再依第 4.3 節於安全時機執行 `--ota-setup`。
+- 先輸出 status，再等待約 15 秒輸出診斷，兩份 JSON 都要看。診斷取兩次即時樣本，核對版本／build ID／PID、程序穩定、必要工作計數增加、核心／MQTT／同步與三服務 active／enabled。
+- result=pass：自動技術檢查通過；仍需真人辨識、方向、語音、影像、建檔照及特徵同步實測。
+- result=warning：核心通過，但相機新影像或待寄通知需要排查；不宣稱完整業務通過。
+- result=waiting_release：只代表原服務與三服務穩定、尚未首次納管正式套件，不能加 --expect-version，也不代表安裝成功。
+- result=fail：版本／角色、最近作業、服務、blocked、核心／同步／計數等有問題；進行中的作業等完成，其餘依 reason 與日誌排查。
+- pass／warning／waiting_release 的結束碼都是 0，fail 為 1；結束碼 0 不能一律當成升級成功。診斷不重啟、不更新、不回退、不寄信、不修改 OTA 紀錄。
+
+<a id="installed-check"></a>
+
+#### current 不存在、首次接入或舊腳本誤進安裝精靈
+
+出現 sudo／伺服器 IP 安裝提示時，按 Ctrl+C 中止，不填設定。依第 4.1 節取得固定工具，在該獨立工具目錄查狀態：
+
+```bash
+cd "$FACIAL_OTA_TOOLS" &&
+python3 -m ota.setup --status --project "$HOME/facial_recognition"
+```
+
+waiting_release 的診斷使用相同工具目錄，僅指定 --expect-role production，不指定尚未安裝的版本。current 尚未建立時不偽造 symlink；診斷不存在時先取得固定新版工具，不重裝已運作的辨識服務。
+
+一般 app OTA 不替換原專案工具或獨立 updater。需維護 agent 才依第 4.1 節執行 setup；驗證 v1.5.3 自動更新時不執行維護或重啟。
 
 #### 原始指令與人工判讀（舊工具也可用）
 
 完整狀態、即時健康及三個服務一次查詢：
 
 ```bash
-cd "$HOME/facial_recognition"
-bash install.sh --ota-status
+cd "$HOME/.local/share/facial-ota/current" &&
+python3 -m ota.setup --status --project "$HOME/facial_recognition"
 curl --noproxy '*' -fsS http://127.0.0.1:8765/health | python3 -m json.tool
 systemctl --user show facial_recognition.service -p MainPID -p NRestarts
 systemctl --user is-active facial_recognition.service facial-ota-poll.service facial-ota-notify.service
@@ -1301,7 +1285,7 @@ PY
 | 舊機設定 | 僅設定模式跑兩次 | config 不變、UUID 相同、私有設定 600 |
 | 自動接入 | 原服務運行時執行 --ota-setup | 自動下載、備份、遷移、驗收、啟用，不手改服務 |
 | 首次正式版待命 | production、只有 RC 或 GitHub 不可達時執行 --ota-setup | waiting_release、三服務啟用，原辨識／MQTT／config 不變，不冒充正式版、不因缺正式版寄失敗信 |
-| 待命跳過 RC | 發布適用專案 RC，等輪詢後查 last_poll | query_ok=true、checked_at 晚於發布、rc_skipped 有該版；測試機更新，正式機原服務不變 |
+| 待命跳過 RC | 發布 RC，等輪詢後查 last_poll | query_ok=true、checked_at 晚於發布、rc_skipped 有該版；測試機更新，正式機原服務不變 |
 | 首個正式版 | 待命時人工推送帶部署契約的正式 tag | 自動下載／備份／切換／驗收成 managed；失敗還原原服務、待命繼續並寄信，不無限重試壞版 |
 | 多台共用設定 | 匯出 profile，在兩台不同專案匯入 | 無重複輸入帳密、UUID 不同，各自 config 保留 |
 | 設定熱讀 | poll／notify 運行中修改 SMTP／token | 無需停機重啟，下一輪使用新值 |
@@ -1317,7 +1301,7 @@ PY
 | MQTT 補同步 | 維護停機時新增測試建檔照 | 啟動後不重發通知也補齊照片／特徵 |
 | 準備失敗 | 摘要錯誤／下載中斷 | 舊版不中斷，失敗通知保存並寄送 |
 | 相機暫離線 | 更新前／新版啟動時斷相機網路，寬限內恢復 | 更新可成功、不回退、不寄 OTA 失敗信 |
-| 相機持續離線 | 離線超過寬限、多輪監看 | 一封相機異常信，恢復再斷才重新通知 |
+| 相機持續離線 | 核心仍正常、相機無影像 | 診斷 warning／camera_ok=false；不回退、不產生背景 OTA 警示 |
 | 核心故障 | 測試套件啟動／模型失敗 | 回退成功、最新共享資料保留 |
 | 回退故障 | 隔離環境使新舊版驗收都失敗 | blocked，信含回退失敗當下時間及時區 |
 | SMTP 中斷 | 產生失敗，寄信不可達，重啟後恢復 | 待寄／時間保留，恢復補送 |
@@ -1331,7 +1315,7 @@ PY
 
 <a id="ota-field-acceptance"></a>
 
-### 8.1 本輪已完成的正常更新實測流程
+### 8.1 歷史：v1.4.0 正常更新實測流程
 
 以下為 v1.4.0 本輪實測順序；技術指令見第 2.4、3.1、4.1、6、7.1、7.4 節。主管可直接閱讀[簡短工作紀錄](OTA_TEST_RECORD.md)。
 
@@ -1424,7 +1408,7 @@ PY
 
 依使用者要求，本輪取消本機 stage 替換與人工測試通知：使用原 GitHub 儲存庫、正式封裝工具與未改寫的常駐 OTA 服務，已發布符合選版規則的故障 RC。角色維持 test／production；測試機接收 RC、正式機略過 RC，這項選版規則仍有差異，不能稱為正式機已執行相同故障驗收。
 
-1. 發布前核對現場基準、備份、目前遠端 tag 與下一個 RC 版號，以及相同專案下會收到 RC 的 test 主機；現有 manifest 依專案篩選，沒有單一裝置白名單。
+1. 當時依舊 manifest 專案篩選限定測試範圍；這是歷史流程。現在無專案白名單，故障演練須使用隔離 repo／測試環境，不對所有 test／production 主機放行故障版本。
 2. 第一個故障 RC：故障包含在新套件的應用程式啟動碼，套件摘要、離線依賴與安裝準備須正常；不修改舊版或 OTA 更新器。由現場自行查詢 Release、下載、驗摘要、安裝、切換、健康驗收失敗並回退，確認實際失敗通知寄達。
 3. 第二個故障 RC：暫時讓測試機 SMTP 不可達，再由另一個真實故障版本觸發更新失敗通知；核對待寄、重啟寄信服務後仍保留，還原 SMTP 後確認同一事件補寄成功。通知由原失敗處理自動產生，不手動呼叫 _enqueue、不更動事件地點，更新紀錄保留。
 4. 發布正常 RC 收尾：移除應用程式故障，沿用已驗證依賴；由現場自動更新，正常成功紀錄與即時健康、真人辨識／語音／同步驗收通過後，才考慮正常版本晉升正式版。故障 RC 不得晉升正式版。
@@ -1555,7 +1539,7 @@ journalctl --user -u facial-ota-poll.service -u facial_recognition.service \
 | 改 SMTP／token 後逐台 stop／restart | 新版服務每輪重讀設定 |
 | 新版 app 更新、失敗回退、通知補送 | 現場背景服務自動完成 |
 | 不同 Python minor | 已安裝的相符系統 Python 可自動選用；未安裝或 CPU 不符時保留原服務，不自行改 OS |
-| 發布側手填 CPU／Python／輸出路徑 | 預設從封裝環境及版本自動取得 |
+| 發布側核對 CPU／Python／依賴 | 明列於已測部署契約；本次純文件發布沿用 v1.5.2 契約 |
 
 - 仍需一次性提供新版工具與主機權限；只有 AnyDesk、尚無 updater 的舊主機，無法由開發機憑空遠端安裝。
 - API／地點／相機等現場參數、憑證與角色需由管理者提供；不從另一台複製業務 config。
