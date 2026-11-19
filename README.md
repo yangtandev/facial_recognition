@@ -28,8 +28,12 @@
 | 角色 | 自動更新範圍 |
 | --- | --- |
 | development 開發機 | 不自動更新，不安裝 OTA 背景服務 |
-| test 測試機 | 適用專案的較新 RC／正式版 |
-| production 正式機 | 適用專案的較新正式版 |
+| test 測試機 | 所有專案的較新 RC／正式版 |
+| production 正式機 | 所有專案的較新正式版 |
+
+本版移除專案白名單：同一 repo 的已放行正式 tag 適用所有專案（包含 jenyi-xg），不再依 API 主機名稱篩選。Python／CPU、部署契約、模型、依賴及設定遷移檢查仍保留；各機沿用自己的 API、地點、相機、UUID 與資料。專案名稱仍用於通知及現場資訊。
+
+這項變更尚須發布與現場部署才會生效。新清單固定保留 `projects: ["*"]` 供舊 tag-only agent 使用；新版 agent 則忽略舊清單的 `projects` 限制。舊 agent 若要接收清單仍只列 demosite 的舊 tag，須先用已發布的新版工具執行 `--ota-setup` 維護獨立 agent；只修改開發端檔案或只更新 app 不會替換現場獨立 agent。不修改已發布的 tag；以下歷史驗收中的 demosite 限制僅描述當時版本。
 
 <a id="development-host"></a>
 
@@ -427,12 +431,12 @@ journalctl --user -u facial-ota-poll.service -u facial-ota-setup.service --since
 - 推送帶部署契約的正式 tag 就是人工放行點。
 - 新正式機已接入 waiting_release 時，RC 發布也會實際輪詢並記錄跳過；首個帶契約正式 tag 推送後自動首次安裝，不需再人工下接入指令。
 - 測試機已測 v1.0.2-rc.1 時，不因 v1.0.1 發布而降版。
-- 不適用專案或沒有部署契約的 tag 跳過；主機不互相等待。
+- 沒有部署契約的 tag 跳過；各專案獨立更新、不互相等待。
 - 人工發現功能問題但健康驗收已通過時，不會因人工回報而自動回退；修正後重走 RC。
 
 ### 5.2 查到新版後
 
-1. 依角色、SemVer、專案、部署契約與成功／失敗紀錄篩選 Git tags；已處理版本自動跳過，保存 tag→commit 身分，拒絕移動過的 tag。
+1. 依角色、SemVer、部署契約與成功／失敗紀錄篩選 Git tags，不按專案篩選；已處理版本自動跳過，保存 tag→commit 身分，拒絕移動過的 tag。
 2. 確認舊版核心及 MQTT／同步正常；新版健康訊號排除僅攝影機無影像的情況。
 3. 取得固定 Git commit；驗證後重用模型及完整依賴環境，否則另建 venv、只補缺少的鎖定 wheels；檢查模型與設定遷移，舊版繼續服務。
 4. 備份 config，停止辨識與 MQTT，切換並啟動新版。
@@ -862,7 +866,7 @@ v1.5.1 由上述正常 RC.2 晉升，僅更新發布與操作文件；不晉升�
 ```bash
 python3 -m ota.tag_source \
   --wheelhouse ota/dist/verify-v1.4.1-rc.1-l9lnyx3j/wheelhouse \
-  --projects demosite --python 3.12 --architecture x86_64
+  --python 3.12 --architecture x86_64
 python3 -m unittest ota.test_ota ota.test_setup ota.test_diagnostics ota.test_tag_source -q
 bash -n install.sh
 git diff --check
@@ -871,7 +875,7 @@ git diff --check
 - 本輪沿用 77 個已測 wheels，包括 torch 2.2.2+cpu、torchvision 0.17.2+cpu；原始碼基底是正常 v1.4.0，並非故意啟動失敗的 RC worktree。
 - format=1 的 requirements 僅接受 `套件==固定版本`、註解／空白與已鎖定的 `./other/*.whl`；遠端 URL、範圍、其他 pip 選項會在準備前拒絕。
 - 清單產生不解析／升級依賴。requirements、模型或 wheels 改動後重新產生，並重做相應驗證；將清單與所有應用程式變更一起審閱、提交。沒有 commit／push 授權時停在本機待審狀態。
-- `--projects demosite otherproject` 明列適用專案；全專案才使用 `--projects '*'`。
+- 不再提供 `--projects` 白名單參數；清單自動寫入 `projects: ["*"]`，讓舊 tag-only agent 也可接收全專案版本。新版 agent 不要求這個舊欄位，也不拿它篩選專案。
 - 首次安裝或依賴變更時，下載缺少的鎖定 wheel；PyPI wheel 需檔名、大小、摘要吻合，CPU PyTorch 使用固定 CPU URL，私有 pvms wheel 隨來源提供。依賴有變不能保證只下載一兩個套件：已安裝不等於原 wheel 還在。
 - 環境重用需要可核對的目標 wheel 材料（舊 release/wheelhouse 或已驗快取），不能只憑同名同版本及現場自行產生的 RECORD 判定相同；材料不足時另建環境並補下載。wheel 同名同版本但內容改變也會被辨識。
 - `ota.package_release` 僅保留舊離線包／prepare-baseline 相容用途，不再作新 OTA 的發布入口。
@@ -1307,7 +1311,8 @@ PY
 | 重開機恢復 | 維護時段 sudo reboot，登入原使用者桌面再跑 --ota-check | 三服務 active／enabled、正確版本運行；再測影像、真人辨識、語音與建檔照 |
 | SMTP | 精靈選寄測試信 | 管理員收到、密碼不顯示／入日誌 |
 | 選版 | 發 RC，再發同目標正式版 | RC 僅測試機；正式版兩種角色都更新 |
-| tag 契約／專案 | 無契約、移動 tag、舊版、不適用專案 | 不更新；移動／不合法契約記失敗 |
+| tag 契約 | 無契約、移動 tag、舊版 | 不更新；移動／不合法契約記失敗 |
+| 全專案更新 | jenyi-xg 首次接入及日常更新，舊清單僅列 demosite 或未含 projects | 不受專案欄位限制、保留現場設定；production 仍跳過 RC |
 | 設定遷移 | 新欄位、更名，另測衝突 | 保留現場／未知欄位，衝突拒絕 |
 | MQTT 補同步 | 維護停機時新增測試建檔照 | 啟動後不重發通知也補齊照片／特徵 |
 | 準備失敗 | 摘要錯誤／下載中斷 | 舊版不中斷，失敗通知保存並寄送 |

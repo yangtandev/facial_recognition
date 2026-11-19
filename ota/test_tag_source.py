@@ -86,7 +86,7 @@ class TagTests(unittest.TestCase):
         wheels.mkdir()
         (wheels / vendor.name).write_bytes(vendor.read_bytes())
         with patch("ota.tag_source.subprocess.check_output", return_value="\0".join(files).encode()):
-            contract = source.contract(app, wheels, ["project"], "3.12", "x86_64")
+            contract = source.contract(app, wheels, "3.12", "x86_64")
         atomic_json(app / source.CONTRACT, contract)
         manifest = {**contract, "version": "v1.0.1-rc.1", "commit": self.commit,
                     "build_id": "v1.0.1-rc.1:" + self.commit, "sha256": digest(app / source.CONTRACT)}
@@ -143,11 +143,34 @@ class TagTests(unittest.TestCase):
 
     def test_contract_rejects_bad_schema_duplicate_wheels_and_unsafe_paths(self):
         _, _, manifest, _ = self.fixture()
-        for change in ({"data_schema": 2}, {"projects": []}, {"wheels": manifest["wheels"] * 2},
+        for change in ({"data_schema": 2}, {"wheels": manifest["wheels"] * 2},
                        {"models": {"../escape.pt": manifest["models"][source.FEATURE_MODEL]}},
                        {"feature_model_sha256": "0" * 64}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 source.validate({**manifest, **change})
+
+    def test_contract_is_global_and_legacy_project_metadata_is_optional(self):
+        _, _, manifest, _ = self.fixture()
+        self.assertEqual(["*"], manifest["projects"])
+        for projects in (["demosite"], []):
+            source.validate({**manifest, "projects": projects})
+        del manifest["projects"]
+        source.validate(manifest)
+
+    def test_jenyi_updates_across_projects_but_production_skips_rc(self):
+        tags = [{"tag_name": "v1.2.0-rc.1"}, {"tag_name": "v1.1.0"}]
+        for role, expected in (("production", "v1.1.0"), ("test", "v1.2.0-rc.1")):
+            self.agent.config["role"] = role
+            for manifest in ({"projects": ["demosite"]}, {}):
+                with self.subTest(role=role, manifest=manifest), \
+                     patch.object(self.agent, "identity", return_value={"project": "jenyi-xg", "role": role}), \
+                     patch.object(self.agent, "releases", return_value=list(tags)), \
+                     patch.object(self.agent, "manifest", return_value=manifest), \
+                     patch.object(self.agent, "update") as update:
+                    self.agent.once()
+                self.assertEqual(expected, update.call_args.args[0]["tag_name"])
+                if role == "production":
+                    self.assertEqual(["v1.2.0-rc.1"], self.agent.status()["last_poll"]["rc_skipped"])
 
     def test_source_rejects_links_submodules_and_missing_prerequisites(self):
         app, files, _, _ = self.fixture()

@@ -195,16 +195,36 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.site, read_json(self.shared / "config.json"))
         self.assertEqual(0, setup.agent.store.outstanding())
 
-    def test_waiting_uses_tag_suffix_and_project_ignoring_release_flags(self):
+    def test_waiting_uses_tag_suffix_ignoring_legacy_projects_and_release_flags(self):
         setup = self.waiting()
         releases = [{"tag_name": tag, "prerelease": pre, "draft": draft} for tag, pre, draft in (
             ("v1.4.0-rc.9", False, False), ("v1.4.0", True, False), ("v1.4.1", False, True), ("v1.3.9", False, False))]
         with patch("ota.updater.Agent.releases", return_value=releases), \
-             patch("ota.updater.Agent.manifest", return_value={"projects": ["another-project"]}) as manifest:
+             patch("ota.updater.Agent.identity", return_value={"project": "jenyi-xg"}), \
+             patch("ota.updater.Agent.manifest", return_value={"projects": ["demosite"]}) as manifest, \
+             patch("ota.setup.launch") as dispatch:
             setup.agent.once()
-        self.assertEqual(3, manifest.call_count)
-        self.assertEqual("waiting_release", setup.agent.store.get("last_poll")["action"])
+        manifest.assert_called_once()
+        self.assertEqual("v1.4.1", manifest.call_args.args[0]["tag_name"])
+        self.assertEqual("v1.4.1", dispatch.call_args.kwargs["version"])
+        self.assertEqual("enrollment_requested", setup.agent.store.get("last_poll")["action"])
         self.assertEqual(0, setup.agent.store.outstanding())
+
+    def test_jenyi_first_stable_install_ignores_legacy_project_list_and_keeps_site(self):
+        self.site["Server"]["API_url"] = "https://jenyi-xg.api.example.com/api/v1"
+        atomic_json(self.shared / "config.json", self.site)
+        setup = self.waiting()
+        self.stable()
+        with patch("ota.updater.Agent.identity", return_value={"project": "jenyi-xg",
+                "device_id": self.config["device_id"], "role": "production", "location": "現場"}), \
+             patch("ota.updater.Agent.manifest", return_value={**self.info, "projects": ["demosite"]}):
+            setup.agent.once()
+            worker = self.worker()
+            self.assertTrue(worker.run())
+        self.assertEqual("complete", worker.data["phase"])
+        self.assertEqual(self.new, (self.state / "current").resolve())
+        self.assertEqual(self.site["Server"], read_json(self.shared / "config.json")["Server"])
+        self.assertEqual(self.config["device_id"], read_json(self.state / "agent.json")["device_id"])
 
     def test_waiting_query_failure_is_not_an_update_failure_and_leaves_service_running(self):
         setup = self.waiting()

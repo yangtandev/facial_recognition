@@ -1,7 +1,7 @@
 {
   "format": 1,
   "projects": [
-    "demosite"
+    "*"
   ],
   "python": "3.12",
   "architecture": "x86_64",

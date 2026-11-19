@@ -189,9 +189,6 @@ class Agent:
                 if manifest is None:
                     releases.remove(candidate)
                     continue
-                if "*" not in manifest["projects"] and identity["project"] not in manifest["projects"]:
-                    releases.remove(candidate)
-                    continue
                 self.check_waiting()
                 self.poll_record(summary, "enrollment_requested", selected_version=candidate["tag_name"])
                 launch(self.shared, self.root / "agent.json", automatic=True, version=candidate["tag_name"])
@@ -608,13 +605,11 @@ class Agent:
                 if manifest is None:
                     releases.remove(candidate)
                     continue
-                if "*" in manifest["projects"] or identity["project"] in manifest["projects"]:
-                    self.poll_record(poll, "update_selected", selected_version=candidate["tag_name"])
-                    if candidate["tag_name"] == retry:
-                        self.store.set("retry", "")
-                    self.update(candidate, manifest)
-                    break
-                releases.remove(candidate)
+                self.poll_record(poll, "update_selected", selected_version=candidate["tag_name"])
+                if candidate["tag_name"] == retry:
+                    self.store.set("retry", "")
+                self.update(candidate, manifest)
+                break
             else:
                 self.poll_record(poll, "no_update")
 

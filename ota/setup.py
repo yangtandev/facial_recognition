@@ -90,10 +90,8 @@ class Setup:
             if manifest is None:
                 releases.remove(candidate)
                 continue
-            if "*" in manifest["projects"] or project in manifest["projects"]:
-                return candidate, manifest
-            releases.remove(candidate)
-        raise RuntimeError("No deployable Git tag applies to this role/project; ota/deploy.json is required")
+            return candidate, manifest
+        raise RuntimeError("No deployable Git tag applies to this role; ota/deploy.json is required")
 
     def original(self):
         agent = self.agent

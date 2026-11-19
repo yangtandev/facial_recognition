@@ -49,9 +49,6 @@ def validate(value):
     if (not re.fullmatch(r"3\.\d{1,2}", value.get("python", ""))
             or value.get("architecture") not in ("x86_64", "aarch64")):
         raise ValueError("Explicit Python/CPU target required")
-    projects = value.get("projects")
-    if not isinstance(projects, list) or not projects or not all(isinstance(p, str) and p for p in projects):
-        raise ValueError("Explicit project applicability required")
     if not isinstance(value.get("defaults"), dict):
         raise ValueError("Configuration defaults required")
     if not re.fullmatch(r"[0-9a-f]{64}", value.get("requirements_sha256", "")):
@@ -444,7 +441,7 @@ def stage(agent, release, manifest, attempt, compare_baseline=True):
     return app, info
 
 
-def contract(root, wheelhouse, projects, python, architecture):
+def contract(root, wheelhouse, python, architecture):
     """Offline authoring: use the complete, already tested wheelhouse."""
     root, wheelhouse = Path(root), Path(wheelhouse)
     files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode().split("\0")
@@ -476,7 +473,8 @@ def contract(root, wheelhouse, projects, python, architecture):
         wheels.append(item)
     defaults = runpy.run_path(str(root / "setting/build_config.py"))["default_config"]
     validate_requirements(root, wheels)
-    return validate({"format": 1, "projects": projects, "python": python, "architecture": architecture,
+    # Older agents still inspect this field; new agents do not filter by project.
+    return validate({"format": 1, "projects": ["*"], "python": python, "architecture": architecture,
                      "config_schema": 1, "data_schema": 1, "defaults": defaults, "models": models,
                      "feature_model_sha256": models[FEATURE_MODEL]["sha256"], "wheels": wheels,
                      "requirements_sha256": requirements_digest(root / "requirements.txt")})
@@ -486,11 +484,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".")
     parser.add_argument("--wheelhouse", required=True)
-    parser.add_argument("--projects", nargs="+", required=True)
     parser.add_argument("--python", default="3.12")
     parser.add_argument("--architecture", default="x86_64", choices=("x86_64", "aarch64"))
     args = parser.parse_args()
-    value = contract(args.root, args.wheelhouse, args.projects, args.python, args.architecture)
+    value = contract(args.root, args.wheelhouse, args.python, args.architecture)
     atomic_json(Path(args.root) / CONTRACT, value)
     print("Prepared tag contract:", len(value["wheels"]), "locked wheels; commit with the tested source")
 
