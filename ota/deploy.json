@@ -61,6 +61,8 @@
       ]
     },
     "Clothes_detection": false,
+    "hazard_notice_enabled": false,
+    "hazard_notice_seconds": 5,
     "Clothes_show": false,
     "Clothes_model": "leeyunjai_ppe-11s.pt",
     "Clothes_model_helmet_class": 0,
