@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import QLibraryInfo, QTimer, QSocketNotifier
 from init.function import *
+from init.hazard_notice import HazardNoticeState
 from init.model import Detector, Comparison
 import init.model  # [2026-02-06 Fix] Import module for config syncing
 from init.camera import VideoCapture
@@ -123,7 +124,8 @@ class CameraSystem:
             f"CameraSystem init: frame_num={self.frame_num}, ip={ip}, n={n}, single_cam={self.n_camera}")
         if frame_num == 1 and n < 2:
             return
-        self.win = MainWindow(self.updata_screen, frame_num)
+        self.win = MainWindow(self.updata_screen, frame_num,
+                              hazard_notice=system.state.hazard_notices[frame_num])
         self.img1_size = (self.win.img1.width(), self.win.img1.height())
         self.img2_size = (self.win.img2.width(), self.win.img2.height())
         self._last_window_title = None
@@ -655,6 +657,7 @@ API = build_api_client(CONFIG)
 
 @dataclass
 class GlobalState:
+    hazard_notices: List[Any] = None
     max_box: List[Any] = None
     same_people: List[float] = None
     same_zscore: List[float] = None
@@ -699,6 +702,7 @@ class FaceRecognitionSystem:
         self.health.set(config=True)
         self.n_camera = 2
         self.state = GlobalState()
+        self.state.hazard_notices = [HazardNoticeState(CONFIG) for _ in range(self.n_camera)]
         self.state.max_box = [None] * self.n_camera
         self.state.same_people = [0.0] * self.n_camera
         self.state.same_zscore = [0.0] * self.n_camera
@@ -1478,6 +1482,8 @@ class FaceRecognitionSystem:
             import init.function as function
             function.CONFIG = CONFIG
             function.API = build_api_client(CONFIG)
+            for notice in self.state.hazard_notices:
+                notice.configure(CONFIG)
             if server_changed:
                 self._network_tasks_done["sync"] = False
                 self._network_tasks_done["mqtt"] = False

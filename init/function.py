@@ -14,6 +14,7 @@ import cv2
 from PIL import Image, ImageDraw, ImageEnhance
 
 from init.log import LOGGER
+from init.hazard_notice import post_checked_recognition
 
 with open(os.path.join(os.path.dirname(__file__), "../config.json"), "r", encoding="utf-8") as json_file:
     CONFIG = json.load(json_file)
@@ -294,6 +295,13 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
 
     LOGGER.info(f"check_in_out: staff_id={staff_id}, camera_num={camera_num}, n_single={n}, schedule_active={schedule_active}, in_action={is_check_in_action}, out_action={is_check_out_action}")
 
+    hazard_context = None
+    notices = getattr(system.state, "hazard_notices", None)
+    if notices and (is_check_in_action or is_check_out_action):
+        hazard_context = notices[camera_num].begin(staff_id, 'in' if is_check_in_action else 'out')
+        if hazard_context:
+            hazard_context["camera_num"] = camera_num
+
     # 執行簽到
     if is_check_in_action:
         log_metrics(staff_name, camera_num, confidence, action='enter')
@@ -308,7 +316,8 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             callback=log_api_result,
             system=system,
             staff_id=staff_id,
-            action='in'
+            action='in',
+            hazard_context=hazard_context,
         )
         # 語音播報：簽到成功為最高優先權 (Priority=1)，可插播提示語音，但會排隊等待其他簽到語音
         system.speaker.say(f"{staff_name}{CONFIG['say']['in']}", staff_name + "_in", priority=1, token=staff_id)
@@ -327,7 +336,8 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             callback=log_api_result,
             system=system,
             staff_id=staff_id,
-            action='out'
+            action='out',
+            hazard_context=hazard_context,
         )
         # 語音播報：簽離成功為最高優先權 (Priority=1)
         system.speaker.say(f"{staff_name}{CONFIG['say']['out']}", staff_name + "_out", priority=1, token=staff_id)
@@ -647,6 +657,21 @@ def _resolve_api_callback(callback_name):
     return callback
 
 
+def _execute_queued_api(item, func, system):
+    """Return the original status code; reminder handling cannot change access results."""
+    context = item.get("hazard_context")
+    if (context and CONFIG.get("hazard_notice_enabled", False) is True
+            and item["func_name"] in ("face_recognition_in", "face_recognition_out")):
+        action = 'in' if item["func_name"] == "face_recognition_in" else 'out'
+        result, status = post_checked_recognition(API, item["args"][0], action)
+        notices = getattr(system.state, "hazard_notices", None)
+        camera_num = context.get("camera_num")
+        if result in (201, 202) and notices and isinstance(camera_num, int) and 0 <= camera_num < len(notices):
+            notices[camera_num].resolve(context, status)
+        return result
+    return func(*tuple(item.get("args", [])))
+
+
 def _ensure_api_retry_worker(system):
     if system is None:
         return
@@ -675,7 +700,7 @@ def _ensure_api_retry_worker(system):
 
             try:
                 func = _resolve_api_func(item["func_name"])
-                result = func(*tuple(item.get("args", [])))
+                result = _execute_queued_api(item, func, system)
                 if result in [201, 202]:
                     _apply_api_success(
                         func, result,
@@ -725,7 +750,7 @@ def _ensure_api_retry_worker(system):
     system._api_retry_thread.start()
 
 
-def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None, action=None):
+def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None, action=None, hazard_context=None):
     if system is None:
         return
     _ensure_api_retry_worker(system)
@@ -742,6 +767,8 @@ def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None,
         "attempts": 0,
         "last_error": None,
     }
+    if hazard_context:
+        item["hazard_context"] = hazard_context
     with system._api_retry_lock:
         queue_items = _prune_expired_api_calls(_load_api_queue_locked())
         queue_items.append(item)
@@ -753,7 +780,7 @@ def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None,
         f"(staff_id={staff_id}, action={action}, queue_size={queue_size}, ttl=24h)")
 
 
-def async_api_call(func, args=(), callback=None, max_retries=20, retry_delay=0.5, system=None, staff_id=None, action=None):
+def async_api_call(func, args=(), callback=None, max_retries=20, retry_delay=0.5, system=None, staff_id=None, action=None, hazard_context=None):
     """
     將 API 呼叫寫入持久化 FIFO 佇列，並由背景 worker 依序送出。
     
@@ -773,6 +800,7 @@ def async_api_call(func, args=(), callback=None, max_retries=20, retry_delay=0.5
         system=system,
         staff_id=staff_id,
         action=action,
+        hazard_context=hazard_context,
     )
 
 def log_api_result(res):

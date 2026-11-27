@@ -1660,6 +1660,9 @@ class Comparison:
         self.display_state['person_id'] = person_id
         self.display_state['last_update'] = time.time()
         self.system.state.same_class[self.frame_num] = person_id
+        notices = getattr(self.system.state, "hazard_notices", None)
+        if notices:
+            notices[self.frame_num].set_person(person_id)
         # [2026-03-10 Fix] Do NOT reset clothes[] here — it causes a race condition
         # where Detector sets clothes=True but this timer-based reset clobbers it
         # before Comparison/main_camera can read it, resulting in perpetual "請正確著裝".

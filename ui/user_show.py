@@ -12,6 +12,7 @@ from PyQt5 import QtCore
 from ui.window_title import LargeTitleBar
 import os, json, time, subprocess, sys
 from ota.health import BUILD_IDENTITY
+from init.hazard_notice import HAZARD_NOTICE_TEXT
 
 def get_app_version():
     if BUILD_IDENTITY["version"] != "unknown":
@@ -167,7 +168,7 @@ class AdminPasswordDialog(QDialog):
 
 
 class MainWindow(QWidget, Ui_Form):
-    def __init__(self, fun, frame_num, parent=None):
+    def __init__(self, fun, frame_num, parent=None, hazard_notice=None):
         super(MainWindow, self).__init__(parent)
         self.setupUi(self)
         self.setWindowIcon(QIcon(os.path.join(os.path.dirname(__file__), "face-detection.png")))
@@ -237,6 +238,30 @@ class MainWindow(QWidget, Ui_Form):
         self.version_label.setStyleSheet(
             self.version_label_style(self.hint2.styleSheet()))
         self.version_label.hide()
+        self.hazard_notice = hazard_notice
+        self.hazard_card = QWidget(self)
+        self.hazard_card.setObjectName("hazardNoticeCard")
+        self.hazard_card.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.hazard_card.setStyleSheet('''
+            QWidget#hazardNoticeCard { background: #ffda76; border: 2px solid #efb83c;
+                border-radius: 12px; }
+            QLabel { color: #382600; background: transparent; border: none; }
+        ''')
+        hazard_layout = QVBoxLayout(self.hazard_card)
+        hazard_layout.setContentsMargins(16, 10, 16, 10)
+        hazard_layout.setSpacing(2)
+        self.hazard_text = QLabel(HAZARD_NOTICE_TEXT)
+        self.hazard_text.setAlignment(QtCore.Qt.AlignCenter)
+        self.hazard_text.setWordWrap(True)
+        self.hazard_countdown = QLabel()
+        self.hazard_countdown.setAlignment(QtCore.Qt.AlignCenter)
+        hazard_layout.addWidget(self.hazard_text)
+        hazard_layout.addWidget(self.hazard_countdown)
+        self.hazard_card.hide()
+        self.hazard_timer = QTimer(self)
+        self.hazard_timer.timeout.connect(self.update_hazard_notice)
+        if hazard_notice is not None and hazard_notice.enabled:
+            self.hazard_timer.start(100)
         self.win_resize(None)
         self.btn_setting.raise_()
 
@@ -353,6 +378,30 @@ class MainWindow(QWidget, Ui_Form):
         if hasattr(self, "btn_setting"):
             self.btn_setting.raise_()
 
+    def update_hazard_notice(self):
+        remaining = self.hazard_notice.remaining() if self.hazard_notice else 0
+        if remaining:
+            self.hazard_countdown.setText(f"{remaining} 秒後自動關閉")
+            self.hazard_card.show()
+            self.hazard_card.raise_()
+        else:
+            self.hazard_card.hide()
+
+    def position_hazard_notice(self):
+        if not hasattr(self, "hazard_card"):
+            return
+        camera = self.img1.geometry()
+        margin = max(12, int(camera.width() * 0.03))
+        width = max(1, camera.width() - 2 * margin)
+        # Fit the reminder on narrow half-screen windows as well as full screens.
+        font_px = max(16, min(42, int(width / 16)))
+        self.hazard_text.setStyleSheet(f"font-size: {font_px}px; font-weight: bold;")
+        self.hazard_countdown.setStyleSheet(f"font-size: {max(14, font_px // 2)}px;")
+        height = max(100, int(font_px * 3.2))
+        self.hazard_card.setGeometry(camera.x() + margin,
+                                     camera.bottom() - height - margin,
+                                     width, height)
+
     def position_title_label(self):
         if not hasattr(self, "title_label"):
             return
@@ -425,6 +474,7 @@ class MainWindow(QWidget, Ui_Form):
         self.apply_primary_hint_style()
         self.position_title_label()
         self.position_version_label()
+        self.position_hazard_notice()
         pass
 
     def update_screen(self):

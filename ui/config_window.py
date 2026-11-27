@@ -260,6 +260,19 @@ class ConfigWindow(QWidget):
         form_ui.addRow("主題 (Theme):", self.combo_theme)
         layout.addWidget(group_ui)
 
+        group_hazard, form_hazard = self.create_form_group("危害告知單提醒")
+        self.chk_hazard_notice = QCheckBox("啟用危害告知單簽署檢查")
+        self.hazard_notice_seconds = QSpinBox()
+        self.hazard_notice_seconds.setRange(1, 30)
+        self.hazard_notice_seconds.setSuffix(" 秒")
+        self.chk_hazard_notice.toggled.connect(self.hazard_notice_seconds.setEnabled)
+        form_hazard.addRow(self.chk_hazard_notice)
+        form_hazard.addRow("提醒顯示時間：", self.hazard_notice_seconds)
+        hazard_hint = QLabel("未簽署時顯示「請先填寫工區危害告知單」\n時間到自動消失，切換人員時立即清除。")
+        hazard_hint.setWordWrap(True)
+        form_hazard.addRow(hazard_hint)
+        layout.addWidget(group_hazard)
+
         # 功能開關
         group_feat, form_feat = self.create_form_group("功能開關")
         self.chk_clothes = QCheckBox("啟用服裝/安全帽偵測 (Clothes Detection)")
@@ -490,6 +503,9 @@ class ConfigWindow(QWidget):
             theme = cfg.get("theme", "dark")
             idx = 0 if theme == "dark" else 1
             self.combo_theme.setCurrentIndex(idx)
+            self.chk_hazard_notice.setChecked(cfg.get("hazard_notice_enabled", False) is True)
+            self.hazard_notice_seconds.setValue(int(cfg.get("hazard_notice_seconds", 5)))
+            self.hazard_notice_seconds.setEnabled(self.chk_hazard_notice.isChecked())
 
             self.chk_clothes.setChecked(cfg.get("Clothes_detection", False))
             self.chk_clothes_show.setChecked(cfg.get("Clothes_show", False))
@@ -588,6 +604,8 @@ class ConfigWindow(QWidget):
 
             theme_idx = self.combo_theme.currentIndex()
             cfg["theme"] = "dark" if theme_idx == 0 else "light"
+            cfg["hazard_notice_enabled"] = self.chk_hazard_notice.isChecked()
+            cfg["hazard_notice_seconds"] = self.hazard_notice_seconds.value()
 
             cfg["Clothes_detection"] = self.chk_clothes.isChecked()
             cfg["Clothes_show"] = self.chk_clothes_show.isChecked()

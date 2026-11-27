@@ -50,6 +50,8 @@ default_config = {
         ]
     },
     "Clothes_detection": False,
+    "hazard_notice_enabled": False,
+    "hazard_notice_seconds": 5,
     "Clothes_show": False,
     "Clothes_model": "leeyunjai_ppe-11s.pt",
     "Clothes_model_helmet_class": 0,
