@@ -23,7 +23,7 @@ class Say_:
 
         self.path = os.path.join(os.path.dirname(__file__), "../voice/")
         self.stop_threads = False
-        self.playback_timeout_sec = 3.0
+        self.playback_timeout_sec = 6.0
         self.playback_error_cooldown_sec = 5.0
         self.last_playback_failure_time = 0.0
         
@@ -119,13 +119,11 @@ class Say_:
                 pass
 
     def _fallback_voice_path(self, filename_base):
-        if filename_base.startswith("hint_"):
-            legacy_hint_path = os.path.join(self.path, f"_{filename_base}.mp3")
-            if os.path.isfile(legacy_hint_path) and os.path.getsize(legacy_hint_path) >= 100:
-                return legacy_hint_path
-            generic_face_hint_path = os.path.join(self.path, "hint_face_visible.mp3")
-            if os.path.isfile(generic_face_hint_path) and os.path.getsize(generic_face_hint_path) >= 100:
-                return generic_face_hint_path
+        for suffix in ("_cam0", "_cam1"):
+            if filename_base.endswith(suffix):
+                path = os.path.join(self.path, f"{filename_base[:-len(suffix)]}.mp3")
+                if os.path.isfile(path) and os.path.getsize(path) >= 100:
+                    return path
         for suffix in ("_in", "_out", "_clothes"):
             if filename_base.endswith(suffix):
                 path = os.path.join(self.path, f"{suffix}.mp3")
@@ -266,14 +264,6 @@ class Say_:
     def is_busy(self):
         with self.process_lock:
             return self.current_process is not None and self.current_process.poll() is None
-
-    def is_token_active(self, token):
-        if not token:
-            return False
-        with self.status_lock:
-            start_time = self.last_start_time.get(token, 0.0)
-            end_time = self.last_end_time.get(token, 0.0)
-        return start_time > end_time
 
     def reset(self):
         """[2026-01-30 Fix] Reset speaker state on configuration reload."""

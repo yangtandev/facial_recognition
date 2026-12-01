@@ -16,17 +16,17 @@ import json
 from PIL import Image
 from init.function import (
     analyze_low_light,
-    analyze_backlight_glare,
     analyze_face_blur,
-    analyze_face_occlusion,
-    analyze_head_cover_shadow,
-    describe_face_occlusion,
     crop_face_without_forehead,
     enhance_low_light_frame,
     frame_hash,
     file_tree_stat_hash,
     git_head_commit,
     stable_json_hash,
+    is_schedule_entry_active,
+    prefixed_hint_voice,
+    apply_clothes_gate_hold,
+    clothes_gate_is_fresh,
     check_in_out_qrcode,
     check_in_out,
 )
@@ -56,14 +56,24 @@ with open(os.path.join(os.path.dirname(__file__), "../config.json"), "r", encodi
     CONFIG = json.load(json_file)
 CAMERA = {0: "inCamera", 1: "outCamera"}
 CAM_NAME_MAP = {0: "入口", 1: "出口"}
+CLOTHES_INTERNAL_VEST_CLASS = 0
+CLOTHES_INTERNAL_HELMET_CLASS = 2
 POTENTIAL_MISS_RATIO = 0.8
 Z_SCORE_THRESHOLD = 1.5
-QUALITY_RULE_VERSION = "2026-06-15.6"
+QUALITY_RULE_VERSION = "2026-05-29.1"
 
 test_img = cv2.imread(os.path.join(
     os.path.dirname(__file__), "../other/test_img.jpg"))
 test_img = cv2.resize(test_img, (224, 224))
 tensor_test_img = torch.from_numpy(test_img).unsqueeze(0).permute(0, 3, 1, 2)
+
+
+def clothes_model_helmet_class():
+    return int(CONFIG.get("Clothes_model_helmet_class", 0))
+
+
+def clothes_model_vest_class():
+    return int(CONFIG.get("Clothes_model_vest_class", 4))
 
 
 class Detector:
@@ -89,6 +99,7 @@ class Detector:
         self.clothe_hold_seconds = [2.5, 0.0, 1.5]
         self.last_clothes_hint_speak_time = 0.0
         self.clothes_hint_cooldown_seconds = 2.0
+        self.last_clothes_gate_block_log_time = 0.0
         # 初始化 MediaPipe 處理器
         self.mp_handler = MediaPipeHandler()
 
@@ -113,51 +124,34 @@ class Detector:
         threading.Thread(target=self.face_detector, daemon=True).start()
 
     def _clothes_gate_required(self):
-        return self.do_clothes and (CONFIG.get("Clothes_detection", False) or CONFIG.get("Clothes_show", False))
+        return self.do_clothes and self._is_entry_active() and CONFIG.get("Clothes_detection", False)
+
+    def _say_hint(self, text, filename, priority=2):
+        text, filename = prefixed_hint_voice(text, filename, self.frame_num, CONFIG)
+        self.system.speaker.say(text, filename, priority=priority)
 
     def _is_entry_active(self):
         """
         [2026-02-06 Fix] 判斷當前是否為入口模式 (複製自 main.py 邏輯，供 Detector 使用)
         解決單鏡頭模式下，出口時段誤執行衣著偵測與阻斷的問題。
         """
-        # 1. 判斷是否為單鏡頭
+        schedule_conf = CONFIG.get("Schedule", {})
+        if schedule_conf.get("enabled", False):
+            try:
+                result = is_schedule_entry_active(schedule_conf)
+                return True if result is None else result
+            except Exception as e:
+                LOGGER.error(f"Schedule detector logic error: {e}")
+                return True
+
         ips = [CONFIG["cameraIP"]["in_camera"],
                CONFIG["cameraIP"]["out_camera"]]
         is_single_cam = (ips[0] == ips[1])
 
-        # 雙鏡頭模式：看 frame_num
         if not is_single_cam:
             return self.frame_num == 0
 
-        # 單鏡頭模式：看排程
-        schedule_conf = CONFIG.get("Schedule", {})
-        if not schedule_conf.get("enabled", False):
-            return True  # 無排程預設為入口 (從嚴)
-
-        try:
-            now_time = datetime.now().time()
-            periods = schedule_conf.get("in_periods", [])
-            if not periods:
-                start_str = schedule_conf.get("in_start", "06:00")
-                end_str = schedule_conf.get("in_end", "17:00")
-                periods = [{"start": start_str, "end": end_str}]
-
-            for period in periods:
-                s_str = period.get("start", "00:00")
-                e_str = period.get("end", "00:00")
-                s_str = s_str if s_str.count(':') == 2 else s_str + ':00'
-                e_str = e_str if e_str.count(':') == 2 else e_str + ':00'
-                start_time = datetime.strptime(s_str, "%H:%M:%S").time()
-                end_time = datetime.strptime(e_str, "%H:%M:%S").time()
-                if start_time <= end_time:
-                    if start_time <= now_time <= end_time:
-                        return True
-                else:
-                    if start_time <= now_time or now_time <= end_time:
-                        return True
-            return False
-        except:
-            return True
+        return True
 
     def face_detector(self):
         last_box = None
@@ -168,6 +162,8 @@ class Detector:
 
         while not self.stop_threads:
             now = time.time()
+            if getattr(self.system, "health", None) is not None:
+                self.system.health.pulse(f"detector:{self.frame_num}")
             if self.system.state.frame[self.frame_num] is not None:
                 detection_interval = max(
                     0.01, float(self.system.state.detection_interval))
@@ -215,9 +211,7 @@ class Detector:
                         face_width = x2 - x1
                         min_face_val = self.system.state.min_face[self.frame_num]
 
-                        # [2026-03-06 Revert] Strict threshold when clothes mode is On
-                        # Avoid "請靠近" when clothes detection is on, only start when >= min_face
-                        det_ratio = 1.0 if clothes_active else POTENTIAL_MISS_RATIO
+                        det_ratio = POTENTIAL_MISS_RATIO
 
                         if center_x < roi_x1 or center_x > roi_x2 or face_width < (min_face_val * det_ratio):
                             box = None
@@ -235,8 +229,19 @@ class Detector:
                         if 'face_width' not in locals():
                             face_width = 0
 
-                    # 2. 執行衣著偵測。遠距模式只放寬服裝偵測，不放寬臉辨 min_face。
-                    should_detect_clothes = clothes_active
+                    # 2. 執行衣著偵測。未達臉辨距離時只提示靠近，不顯示 PPE 通過狀態。
+                    face_ready_for_clothes = (
+                        box is not None and
+                        face_width >= self.system.state.min_face[self.frame_num]
+                    )
+                    keep_gate_by_hold = (
+                        clothes_active and
+                        clothes_gate_is_fresh(self.system, now)
+                    )
+                    should_detect_clothes = (
+                        clothes_active and
+                        face_ready_for_clothes
+                    )
                     current_clothes_detections = []
                     # [2026-02-12 Feature] Store detailed JSON log
                     current_clothes_details = {}
@@ -258,21 +263,24 @@ class Detector:
                         except Exception as e:
                             LOGGER.error(f"衣著偵測失敗: {e}")
 
-                        # Debounce
                         now_t = time.time()
-                        for i in range(3):
-                            if not local_clothes_state[i]:
-                                if (now_t - self.clothe_time[i]) < self.clothe_hold_seconds[i]:
-                                    local_clothes_state[i] = True
-                        self.system.state.clothes = local_clothes_state
-                        self.system.state.clothes_gate_pass = bool(
-                            local_clothes_state[0] and local_clothes_state[2])
-                        self.system.state.clothes_gate_time = now if self.system.state.clothes_gate_pass else 0.0
+                        if face_ready_for_clothes:
+                            for i in range(3):
+                                if not local_clothes_state[i]:
+                                    if (now_t - self.clothe_time[i]) < self.clothe_hold_seconds[i]:
+                                        local_clothes_state[i] = True
+                            apply_clothes_gate_hold(
+                                self.system, local_clothes_state, now_t)
                     else:
                         if self.do_clothes:
-                            self.system.state.clothes = [False, False, False]
-                            self.system.state.clothes_gate_pass = False
-                            self.system.state.clothes_gate_time = 0.0
+                            if keep_gate_by_hold:
+                                apply_clothes_gate_hold(
+                                    self.system, [False, False, False], now)
+                            else:
+                                self.system.state.clothes = [
+                                    False, False, False]
+                                self.system.state.clothes_gate_pass = False
+                                self.system.state.clothes_gate_time = 0.0
                             self.system.state.clothes_display_suppressed[self.frame_num] = False
 
                     # 3. QR Code (省略，保持原位)
@@ -281,17 +289,32 @@ class Detector:
                         pass
 
                     clothes_gate_required = self._clothes_gate_required()
-                    clothes_gate_pass = bool(
-                        getattr(self.system.state, "clothes_gate_pass", False) and
-                        now - getattr(self.system.state,
-                                      "clothes_gate_time", 0.0) <= 0.5
-                    )
+                    clothes_gate_pass = clothes_gate_is_fresh(self.system, now)
 
                     # 鐵則：服裝辨識開啟後，未同時通過安全帽+背心，不產生臉辨資料。
                     if clothes_gate_required and not clothes_gate_pass:
-                        self.system.state.hint_text[self.frame_num] = "請正確著裝"
-                        if box is not None and now - self.last_clothes_hint_speak_time >= self.clothes_hint_cooldown_seconds:
-                            self.system.speaker.say(
+                        face_too_small_for_recognition = (
+                            box is not None and
+                            face_width < self.system.state.min_face[self.frame_num]
+                        )
+                        if now - self.last_clothes_gate_block_log_time >= 1.0:
+                            gate_time = getattr(self.system.state, "clothes_gate_time", 0.0)
+                            gate_age = now - gate_time if gate_time else None
+                            LOGGER.info(
+                                f"[服裝Gate阻擋] frame={self.frame_num} clothes={self.system.state.clothes} "
+                                f"gate_pass={getattr(self.system.state, 'clothes_gate_pass', False)} gate_age={gate_age} "
+                                f"face_width={face_width} min_face={self.system.state.min_face[self.frame_num]}"
+                            )
+                            self.last_clothes_gate_block_log_time = now
+                        self.system.state.hint_text[self.frame_num] = (
+                            "請靠近鏡頭" if face_too_small_for_recognition else "請正確著裝"
+                        )
+                        if (
+                            box is not None and
+                            not face_too_small_for_recognition and
+                            now - self.last_clothes_hint_speak_time >= self.clothes_hint_cooldown_seconds
+                        ):
+                            self._say_hint(
                                 CONFIG.get("say", {}).get("clothes", "請正確著裝"),
                                 "hint_clothes",
                                 priority=2,
@@ -327,10 +350,6 @@ class Detector:
                             "captured_at": datetime.now(self.TIMEZONE).isoformat(),
                             "shape": list(new_frame.shape),
                         }
-                        mesh_points = self.mp_handler.get_last_mesh_points(0)
-                        if mesh_points is not None:
-                            packet_meta["mesh_points"] = mesh_points.tolist()
-                            packet_meta["mesh_point_count"] = int(len(mesh_points))
                         self.system.state.frame_data[self.frame_num] = (
                             new_frame, g_status, box, points, legacy_face_zoom_flag, packet_meta)
                     else:
@@ -466,12 +485,61 @@ class Detector:
         roi_x1, roi_x2 = self._roi_bounds(full_frame.shape[1])
 
         fallback_cache = {}
+        helmet_model_cls = clothes_model_helmet_class()
+        vest_model_cls = clothes_model_vest_class()
+
+        def clamp_box(box):
+            h, w = full_frame.shape[:2]
+            x1, y1, x2, y2 = box
+            x1 = max(0, min(w - 1, int(x1)))
+            y1 = max(0, min(h - 1, int(y1)))
+            x2 = min(w, max(x1 + 1, int(x2)))
+            y2 = min(h, max(y1 + 1, int(y2)))
+            return x1, y1, x2, y2
+
+        def target_crop_box(region):
+            if target_face_box is None or not region.startswith("target_"):
+                return None
+
+            fx1, fy1, fx2, fy2 = clamp_box(target_face_box)
+            frame_h, frame_w = full_frame.shape[:2]
+            face_w = max(1, fx2 - fx1)
+            face_h = max(1, fy2 - fy1)
+            face_cx = (fx1 + fx2) / 2
+
+            if region == "target_upper":
+                return clamp_box([face_cx - face_w * 1.6, fy1, face_cx + face_w * 1.6, frame_h])
+            if region == "target_torso":
+                return clamp_box([face_cx - face_w * 1.8, fy2 - face_h * 0.15, face_cx + face_w * 1.8, frame_h])
+
+            half_w = max(frame_w * 0.18, face_w * 2.25)
+            return clamp_box([face_cx - half_w, fy1 - face_h * 1.05, face_cx + half_w, frame_h])
+
+        if target_face_box is not None:
+            target_face_box = list(clamp_box(target_face_box))
 
         def get_fallback_results(region="full"):
             # Use masked frame to horizontally filter background persons.
             # Spatial validator then handles remaining edge cases.
             if region in fallback_cache:
                 return fallback_cache[region]
+
+            target_box = target_crop_box(region)
+            if target_box is not None:
+                x1, y1, x2, y2 = target_box
+                crop = full_frame[y1:y2, x1:x2]
+                if crop.size == 0 or crop.shape[0] < 16 or crop.shape[1] < 16:
+                    fallback_cache[region] = (None, 0, 0)
+                    return fallback_cache[region]
+
+                details["vest"].setdefault("fallback_crops", []).append({
+                    "region": region,
+                    "box": [x1, y1, x2, y2]
+                })
+                result = (self.system.model_clothes(
+                    source=crop, imgsz=640, iou=0.45, conf=0.01, verbose=False)[0], x1, y1)
+                fallback_cache[region] = result
+                return result
 
             mask_frame, mx_offset = self.apply_mask(full_frame)
             y_offset = 0
@@ -623,19 +691,21 @@ class Detector:
             face_w = fx2 - fx1
             face_h = fy2 - fy1
 
-            # Mid-distance handoff: face is valid enough to create a face_box, but
-            # vest still needs zoom fallback. Keep horizontal binding, relax vertical scale.
+            target_fallback = source.startswith("fallback:target")
             zoom_fallback = enable_zoom and source.startswith("fallback")
-            horizontal_limit = face_w * (3.5 if zoom_fallback else 3.0)
-            vertical_limit = face_h * (3.2 if zoom_fallback else 1.8)
-            min_height_ratio = 0.35 if zoom_fallback else 0.5
+            horizontal_limit = face_w * 2.1
+            vertical_limit = face_h * (3.8 if target_fallback or zoom_fallback else 1.8)
+            min_height_ratio = 0.20 if target_fallback or zoom_fallback else 0.5
+            torso_x1 = face_cx - face_w * 0.95
+            torso_x2 = face_cx + face_w * 0.95
 
             horizontal_aligned = abs(face_cx - vest_cx) < horizontal_limit
+            intersects_torso = bx1 <= torso_x2 and bx2 >= torso_x1
             placed_below = by2 > fy2
             not_too_far_down = by1 < (fy2 + vertical_limit)
 
-            if not (horizontal_aligned and placed_below and not_too_far_down):
-                return False, f"Reject: src={source}, horiz={horizontal_aligned}, below={placed_below}, not_far={not_too_far_down} | vy1,vy2={by1},{by2} fy2={fy2} | face_h={face_h}, v_limit={vertical_limit:.0f}"
+            if not (horizontal_aligned and intersects_torso and placed_below and not_too_far_down):
+                return False, f"Reject: src={source}, horiz={horizontal_aligned}, torso={intersects_torso}, below={placed_below}, not_far={not_too_far_down} | vy1,vy2={by1},{by2} fy2={fy2} | face_h={face_h}, v_limit={vertical_limit:.0f}"
 
             # Height check: a folded/handheld vest has a very small bbox height.
             vest_bbox_h = by2 - by1
@@ -657,7 +727,7 @@ class Detector:
                 h_results = self.system.model_clothes(
                     source=head_crop, iou=0.45, conf=0.15, verbose=False)[0]
                 for det in h_results.boxes:
-                    if int(det.cls) == 2:
+                    if int(det.cls) == helmet_model_cls:
                         det_conf = float(det.conf[0])
                         rx1, ry1, rx2, ry2 = det.xyxy[0].cpu(
                         ).numpy().astype(int)
@@ -671,7 +741,7 @@ class Detector:
 
                         if valid:
                             details["helmet"]["detected"] = True
-                            detections.append((2, [gx1, gy1, gx2, gy2]))
+                            detections.append((CLOTHES_INTERNAL_HELMET_CLASS, [gx1, gy1, gx2, gy2]))
                             helmet_found = True
                             break
 
@@ -681,7 +751,7 @@ class Detector:
                 "full")
             helmet_min_conf = 0.12 if enable_zoom else 0.20
             for det in fallback_results.boxes:
-                if int(det.cls) == 2:
+                if int(det.cls) == helmet_model_cls:
                     det_conf = float(det.conf[0])
                     if det_conf < helmet_min_conf:
                         continue
@@ -699,7 +769,7 @@ class Detector:
                         details["helmet"]["fallback_box"] = [
                             gx1, gy1, gx2, gy2]
                         details["helmet"]["conf"] = det_conf
-                        detections.append((2, [gx1, gy1, gx2, gy2]))
+                        detections.append((CLOTHES_INTERNAL_HELMET_CLASS, [gx1, gy1, gx2, gy2]))
                         break
 
         vest_found = False
@@ -731,7 +801,7 @@ class Detector:
                 v_results = self.system.model_clothes(
                     source=body_crop, iou=0.45, conf=0.05, verbose=False)[0]
                 for det in v_results.boxes:
-                    if int(det.cls) == 0:
+                    if int(det.cls) == vest_model_cls:
                         rx1, ry1, rx2, ry2 = det.xyxy[0].cpu(
                         ).numpy().astype(int)
                         gx1, gy1, gx2, gy2 = rx1 + cx, ry1 + cy, rx2 + cx, ry2 + cy
@@ -743,7 +813,7 @@ class Detector:
 
                         if valid:
                             details["vest"]["detected"] = True
-                            detections.append((0, [gx1, gy1, gx2, gy2]))
+                            detections.append((CLOTHES_INTERNAL_VEST_CLASS, [gx1, gy1, gx2, gy2]))
                             vest_found = True
                             break
 
@@ -751,6 +821,9 @@ class Detector:
         if not vest_found:
             if enable_zoom:
                 fallback_regions = [
+                    "target_torso",
+                    "target_upper",
+                    "target_dynamic",
                     "body_dynamic_high",
                     "body_dynamic",
                     "body_dynamic_low",
@@ -767,14 +840,21 @@ class Detector:
                         "full",
                     ]
             else:
-                fallback_regions = ["body"]
+                fallback_regions = [
+                    "target_torso",
+                    "target_upper",
+                    "target_dynamic",
+                    "body",
+                ]
 
             best_vest = None
             for fallback_region in fallback_regions:
                 fallback_results, fallback_offset, fallback_y_offset = get_fallback_results(
                     fallback_region)
+                if fallback_results is None:
+                    continue
                 for det in fallback_results.boxes:
-                    if int(det.cls) == 0:
+                    if int(det.cls) == vest_model_cls:
                         det_conf = float(det.conf[0])
                         if det_conf < 0.25:
                             continue
@@ -799,7 +879,7 @@ class Detector:
                 details["vest"]["fallback_box"] = best_vest["box"]
                 details["vest"]["fallback_region"] = best_vest["region"]
                 details["vest"]["conf"] = best_vest["conf"]
-                detections.append((0, best_vest["box"]))
+                detections.append((CLOTHES_INTERNAL_VEST_CLASS, best_vest["box"]))
                 vest_found = True
 
         # Update State
@@ -927,19 +1007,12 @@ class Comparison:
         self.stop_threads = False
 
         # 用於控制辨識成功後，人員名稱在畫面上停留的時間
-        self.display_state = {
-            'person_id': 'None',
-            'last_update': 0,
-            'voice_token': None,
-            'min_hold_until': 0.0,
-            'max_hold_until': 0.0,
-        }
+        self.display_state = {'person_id': 'None', 'last_update': 0}
         self.last_recognition_time = 0
 
         self.last_api_trigger_time = {}  # 記錄每個人員上次觸發API/語音的時間，用於防止短時間重複播報
 
         self.DISPLAY_STATE_HOLD_SECONDS = 2  # 辨識成功後，名稱顯示的持續時間
-        self.DISPLAY_STATE_MAX_HOLD_SECONDS = 6.0
         self.CONFIDENCE_THRESHOLD = 0.72     # 可靠辨識的信賴度門檻 (員工)
         self.VISITOR_CONF_THRESHOLD = 0.5    # 訪客辨識的信賴度門檻 (低於此值為訪客)
         self.GRAY_ZONE_CONF_LOW = 0.70
@@ -967,6 +1040,10 @@ class Comparison:
         self.repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
         threading.Thread(target=self.face_comparison, daemon=True).start()
+
+    def _say_hint(self, text, filename, priority=2):
+        text, filename = prefixed_hint_voice(text, filename, self.frame_num, CONFIG)
+        self.system.speaker.say(text, filename, priority=priority)
 
     def _runtime_version_metadata(self):
         descriptor_dir = os.path.join(self.repo_root, "media", "descriptors")
@@ -1058,10 +1135,9 @@ class Comparison:
         """
         try:
             json_path = os.path.splitext(image_path)[0] + ".json"
-            saved_at = datetime.now(self.TIMEZONE)
 
             data = {
-                "timestamp": saved_at.isoformat(),
+                "timestamp": datetime.now(self.TIMEZONE).isoformat(),
                 "reason": msg,
                 "metrics": metrics
             }
@@ -1069,23 +1145,11 @@ class Comparison:
                 data["frame_id"] = packet_meta.get("frame_id")
                 data["frame_captured_at"] = packet_meta.get("captured_at")
                 data["frame_shape"] = packet_meta.get("shape")
-                try:
-                    captured_at = datetime.fromisoformat(
-                        str(packet_meta.get("captured_at")))
-                    data["capture_to_save_ms"] = int(
-                        (saved_at - captured_at).total_seconds() * 1000)
-                except Exception:
-                    data["capture_to_save_ms"] = None
             if frame is not None:
-                digest = frame_hash(frame)
-                data["decision_frame_hash"] = digest
+                data["decision_frame_hash"] = frame_hash(frame)
                 data["lossless_frame_file"] = os.path.basename(image_path)
-                data["lossless_frame_hash"] = digest
+                data["lossless_frame_hash"] = frame_hash(frame)
                 data["lossless_frame_format"] = "png"
-                data["frame_sync"] = {
-                    "decision_equals_lossless": True,
-                    "source": "same_copied_frame",
-                }
             if box is not None:
                 data["face_box"] = [int(v) for v in box]
 
@@ -1108,53 +1172,7 @@ class Comparison:
 
     @staticmethod
     def _is_backlight_quality_msg(msg):
-        return (
-            "背後光源" in msg or
-            "BacklightGlare" in msg or
-            "光源散射" in msg or
-            "光線影響" in msg or
-            "FaceLightInterference" in msg or
-            "光線直射" in msg
-        )
-
-    def _quality_hint_payload(self, quality_msg, quality_metrics=None):
-        face_detail = None
-        if isinstance(quality_metrics, dict):
-            face_detail = quality_metrics.get("face_occlusion_detail")
-        if isinstance(face_detail, dict) and "遮擋" in quality_msg:
-            return (
-                face_detail.get("display_text", "請完整露出臉部"),
-                face_detail.get("voice_text", "請完整露出臉部"),
-                face_detail.get("voice_key", "hint_face_visible"),
-            )
-
-        if "低頭" in quality_msg:
-            return "請抬頭", "請抬頭", "hint_look_up"
-        if "抬頭" in quality_msg:
-            return "請低頭", "請低頭", "hint_look_down"
-        if "未置中" in quality_msg:
-            return "請站到中間", "請站到中間", "hint_center"
-        if (
-            "完整露出" in quality_msg or
-            "FaceBoundaryClipped" in quality_msg or
-            "特徵點被切除" in quality_msg or
-            "眼部遮擋" in quality_msg or
-            "臉部遮擋" in quality_msg
-        ):
-            return "請完整露出臉部", "請完整露出臉部", "hint_face_visible"
-        if "影像模糊" in quality_msg or "臉部變形" in quality_msg or "臉部細節遮擋" in quality_msg or "眼睛閉合" in quality_msg:
-            return "無法識別", "無法識別", "hint_unrecognized"
-        if "斜視" in quality_msg or "未正視" in quality_msg or "側臉" in quality_msg:
-            return "請正視鏡頭", "請正視鏡頭", "hint_look_straight"
-        if (
-            "光線直射" in quality_msg or
-            "背後光源" in quality_msg or
-            "BacklightGlare" in quality_msg or
-            "光線影響" in quality_msg or
-            "FaceLightInterference" in quality_msg
-        ):
-            return "無法識別", "無法識別", "hint_unrecognized"
-        return "請對準鏡頭", "請對準鏡頭", "hint_occlusion"
+        return "背後光源" in msg or "BacklightGlare" in msg or "光源散射" in msg
 
     def _show_unrecognized_hint(
             self, now, camera_name, reason, confidence=0.0,
@@ -1170,7 +1188,7 @@ class Comparison:
         if self.system.state.same_class[self.frame_num] != "None":
             self._update_display_state("None")
         if now - self.last_unrecognized_hint_time >= self.UNRECOGNIZED_HINT_COOLDOWN_SECONDS:
-            self.system.speaker.say("無法識別", "hint_unrecognized", priority=2)
+            self._say_hint("無法識別", "hint_unrecognized", priority=2)
             self.last_unrecognized_hint_time = now
         LOGGER.info(
             f"[{camera_name}][無法識別] {reason}, "
@@ -1364,7 +1382,7 @@ class Comparison:
             f"seen={int(state.get('seen_count', 0))}, elapsed={elapsed:.2f}s")
         return False
 
-    def check_face_quality(self, box, points, frame_w, frame_h, gaze_status, mesh_points=None):
+    def check_face_quality(self, box, points, frame_w, frame_h, gaze_status):
         """
         評估人臉品質並計算懲罰係數。
 
@@ -1376,13 +1394,9 @@ class Comparison:
         # 1. 畫面置中檢查 (Center Alignment) - UI 需求
         # ---------------------------------------------------------
         face_center_x = (box[0] + box[2]) / 2
-        face_center_y = (box[1] + box[3]) / 2
         frame_center_x = frame_w / 2
-        frame_center_y = frame_h / 2
         offset = abs(face_center_x - frame_center_x)
-        offset_y = abs(face_center_y - frame_center_y)
         limit_offset = frame_w * 0.15  # 允許偏離 15%
-        limit_offset_y = frame_h * 0.18
         margin = 5
         face_w = max(10, box[2] - box[0])
         face_h = max(10, box[3] - box[1])
@@ -1394,8 +1408,6 @@ class Comparison:
         metrics = {
             'center_offset_px': float(offset),
             'center_limit_px': float(limit_offset),
-            'center_offset_y_px': float(offset_y),
-            'center_limit_y_px': float(limit_offset_y),
             'face_width_px': float(face_w),
             'face_height_px': float(face_h),
             'face_top_px': float(box[1]),
@@ -1409,17 +1421,9 @@ class Comparison:
             'pitch_check': 'Pass',
             'yaw_check': 'Pass'
         }
-        deferred_quality_rejects = []
-
-        def defer_quality_reject(priority, msg):
-            deferred_quality_rejects.append((int(priority), str(msg)))
 
         if offset > limit_offset:
-            defer_quality_reject(
-                10, f"未置中 (偏離 {offset:.1f}px > 容許 {limit_offset:.1f}px)")
-        if offset_y > limit_offset_y:
-            defer_quality_reject(
-                10, f"未置中 (垂直偏離 {offset_y:.1f}px > 容許 {limit_offset_y:.1f}px)")
+            return 0.0, f"未置中 (偏離 {offset:.1f}px > 容許 {limit_offset:.1f}px)", metrics
 
         # ---------------------------------------------------------
         # 2. 特徵點完整性檢查 (Visibility) - 完整性需求
@@ -1440,8 +1444,6 @@ class Comparison:
         # Local import to avoid circular dependency
         from init.function import is_sunset_condition
 
-        frame_to_use = None
-        backlight_reject_msg = ""
         # 由於此檢查需要 crop ROI，為了效能，只在人臉足夠大時執行
         if face_w > 100:
             frame_to_use = self.system.state.frame_mtcnn[self.frame_num]
@@ -1452,27 +1454,10 @@ class Comparison:
                 if is_sunset_condition(frame_to_use, box, points):
                     return 0.0, "光線直射 (Sunset Mode)", metrics
 
-                pose_for_blur = None
-                if gaze_status and len(gaze_status) >= 3:
-                    pose_for_blur = gaze_status[2]
-                blur_metrics = analyze_face_blur(
-                    frame_to_use, box, pose=pose_for_blur)
+                blur_metrics = analyze_face_blur(frame_to_use, box)
                 metrics['face_blur'] = blur_metrics
                 if blur_metrics.get("is_blur", False):
-                    blur_priority = 80
-                    defer_quality_reject(blur_priority, "影像模糊 (BlurFace)")
-
-                head_cover_shadow_metrics = analyze_head_cover_shadow(
-                    frame_to_use, mesh_points=mesh_points, points=points, box=box)
-                metrics['head_cover_shadow'] = head_cover_shadow_metrics
-                if head_cover_shadow_metrics.get("is_head_cover_shadow", False):
-                    # [2026-06-09 Fix] Defer to allow FaceOcclusion precedence
-                    deferred_quality_rejects.append((85, "臉部陰影過重 (HeadCoverShadow)"))
-
-                backlight_metrics = analyze_backlight_glare(frame_to_use, box)
-                metrics['backlight_glare'] = backlight_metrics
-                if backlight_metrics.get("is_backlight_glare", False):
-                    backlight_reject_msg = "光線影響 (FaceLightInterference)"
+                    return 0.0, "影像模糊 (BlurFace)", metrics
 
         # ---------------------------------------------------------
         # 3. 3D 姿態與視線檢查 (Gaze & Pose Check) - 核心邏輯
@@ -1514,8 +1499,7 @@ class Comparison:
                 metrics['is_bad_pose'] = is_bad_pose
 
                 if abs(yaw) > 23.5 and face_w > 430:
-                    defer_quality_reject(
-                        60, f"未正視鏡頭 (SideFaceGeometry Yaw:{yaw:.1f})")
+                    return 0.0, f"未正視鏡頭 (SideFaceGeometry Yaw:{yaw:.1f})", metrics
 
                 low_light_side_face = (
                     metrics.get('quality_low_light', {}).get('too_dark', False) and
@@ -1536,11 +1520,10 @@ class Comparison:
                     )
                 )
                 if low_light_side_face:
-                    defer_quality_reject(
-                        60, f"未正視鏡頭 (LowLightSideFace Yaw:{yaw:.1f})")
+                    return 0.0, f"未正視鏡頭 (LowLightSideFace Yaw:{yaw:.1f})", metrics
 
                 if not is_looking:
-                    defer_quality_reject(50, f"{gaze_msg}")
+                    return 0.0, f"{gaze_msg}", metrics
 
                 # [2026-05-04 Fix v2] 極端姿態硬攔截
                 # 根據實測校正：yaw 25~28° 的照片仍可正常辨識 (6 張實證)，
@@ -1549,12 +1532,7 @@ class Comparison:
                 is_extreme_pose = abs(yaw) > 30 or abs(
                     pitch) > 25 or abs(roll) > 25
                 if is_extreme_pose:
-                    if pitch <= -25.0 and abs(yaw) <= 18.0 and abs(roll) <= 18.0:
-                        defer_quality_reject(
-                            66, f"低頭 (Pitch:{pitch:.1f}° V-Ratio:{metrics.get('v_ratio', 0.0):.2f})")
-                    else:
-                        defer_quality_reject(
-                            65, f"姿態不良 (Yaw:{yaw:.1f}° Pitch:{pitch:.1f}° Roll:{roll:.1f}°)")
+                    return 0.0, f"姿態不良 (Yaw:{yaw:.1f}° Pitch:{pitch:.1f}° Roll:{roll:.1f}°)", metrics
             else:
                 # [2026-01-11 Fix] 若無 Gaze 狀態 (可能因 Race Condition 被清空)，嚴格禁止放行
                 return 0.0, "Gaze Status Missing", metrics
@@ -1580,43 +1558,7 @@ class Comparison:
             # 殺死 9 張極端低頭測試照 (V < 0.35)
             if v_ratio < 0.35:
                 metrics['pitch_check'] = 'Fail (Extreme Low)'
-                defer_quality_reject(
-                    55, f"低頭 (V-Ratio: {v_ratio:.2f} < 0.35)")
-
-            strict_low_head_large_face = (
-                face_w >= 540 and
-                v_ratio < 0.39 and
-                current_ear > 0.24
-            )
-            low_head_side_geometry = (
-                face_w >= 450 and
-                v_ratio < 0.45 and
-                abs(metrics.get('yaw', 0.0)) > 18.0 and
-                current_ear > 0.24
-            )
-            low_head_gaze_geometry = (
-                face_w >= 540 and
-                v_ratio < 0.35 and # [2026-06-10 Fix] 0.54->0.35: Extreme cases only to prevent slightly turned large faces from triggering
-                abs(metrics.get('yaw', 0.0)) > 10.0 and
-                abs(metrics.get('roll_angle', 0.0)) > 5.0 and
-                current_ear > 0.24
-            )
-            metrics['strict_low_head_large_face'] = bool(
-                strict_low_head_large_face)
-            metrics['low_head_side_geometry'] = bool(low_head_side_geometry)
-            metrics['low_head_gaze_geometry'] = bool(low_head_gaze_geometry)
-            if strict_low_head_large_face:
-                metrics['pitch_check'] = 'Fail (Strict Low Head Large Face)'
-                defer_quality_reject(
-                    58, f"低頭 (V-Ratio: {v_ratio:.2f} < 0.40)")
-            if low_head_side_geometry:
-                metrics['pitch_check'] = 'Fail (Low Head Side Geometry)'
-                defer_quality_reject(
-                    58, f"低頭 (V-Ratio: {v_ratio:.2f}, Yaw:{metrics.get('yaw', 0.0):.1f})")
-            if low_head_gaze_geometry:
-                metrics['yaw_check'] = 'Fail (Low Head Gaze Geometry)'
-                defer_quality_reject(
-                    58, f"斜視 (FaceGeometry V:{v_ratio:.2f}, Yaw:{metrics.get('yaw', 0.0):.1f})")
+                return 0.0, f"低頭 (V-Ratio: {v_ratio:.2f} < 0.35)", metrics
 
             # 2. 低頭+遮眼 Combo 過濾 (0.35 <= V < 0.42)
             # [2026-01-22] 針對灰色地帶進行補刀
@@ -1627,36 +1569,7 @@ class Comparison:
                 # [2026-01-26 Refactor] Use pre-extracted EAR
                 if current_ear < 0.22:
                     metrics['pitch_check'] = 'Fail (Combo Low+Cover)'
-                    defer_quality_reject(
-                        58, f"低頭/遮眼 (V {v_ratio:.2f}<0.42 & EAR {current_ear:.2f}<0.22)")
-
-            low_head_eye_visibility_reject = (
-                face_w >= 430 and
-                0.42 <= v_ratio < 0.62 and
-                current_ear < 0.20 and
-                metrics.get('pitch', 0.0) <= -4.0 and
-                abs(metrics.get('yaw', 0.0)) <= 18.0 and
-                abs(metrics.get('roll_angle', 0.0)) <= 15.0
-            )
-            metrics['low_head_eye_visibility_reject'] = bool(
-                low_head_eye_visibility_reject)
-            if low_head_eye_visibility_reject:
-                metrics['pitch_check'] = 'Fail (Low Head Eye Visibility)'
-                defer_quality_reject(
-                    58, f"低頭 (V-Ratio:{v_ratio:.2f}, EAR:{current_ear:.2f})")
-
-            low_head_pose_hard_reject = (
-                metrics.get('pitch', 0.0) <= -14.5 and
-                v_ratio < 0.65 and
-                current_ear > 0.16 and
-                abs(metrics.get('roll_angle', 0.0)) < 18.0
-            )
-            metrics['low_head_pose_hard_reject'] = bool(
-                low_head_pose_hard_reject)
-            if low_head_pose_hard_reject:
-                metrics['pitch_check'] = 'Fail (Pitch Low Head)'
-                defer_quality_reject(
-                    58, f"低頭 (Pitch:{metrics.get('pitch', 0.0):.1f}, V-Ratio:{v_ratio:.2f})")
+                    return 0.0, f"低頭/遮眼 (V {v_ratio:.2f}<0.42 & EAR {current_ear:.2f}<0.22)", metrics
 
             # [2026-05-04 Fix v2] 抬頭/眼睛超出畫面上限過濾
             # 根因：當人抬頭或仰頭使眼睛離開畫面時，v_ratio 會異常升高。
@@ -1664,19 +1577,7 @@ class Comparison:
             # [校正] 門檻從 1.5 提升至 1.6 (v=1.52 實測為正常人臉)。
             if v_ratio > 1.6:
                 metrics['pitch_check'] = 'Fail (Eyes Out of Frame)'
-                defer_quality_reject(
-                    55, f"抬頭/眼睛超出畫面 (V-Ratio: {v_ratio:.2f} > 1.6)")
-            medium_high_head = (
-                340 <= face_w < 430 and
-                v_ratio > 1.18 and
-                box[1] > frame_h * 0.52 and
-                0.18 <= current_ear < 0.30
-            )
-            metrics['medium_high_head'] = bool(medium_high_head)
-            if medium_high_head:
-                metrics['pitch_check'] = 'Fail (Medium High Head)'
-                defer_quality_reject(
-                    55, f"抬頭 (HighHead V-Ratio: {v_ratio:.2f})")
+                return 0.0, f"抬頭/眼睛超出畫面 (V-Ratio: {v_ratio:.2f} > 1.6)", metrics
 
         if 'yaw' in metrics:
             yaw = metrics.get('yaw', 0.0)
@@ -1697,58 +1598,6 @@ class Comparison:
                 large_side_face_risk or medium_side_face_risk)
             metrics['large_side_face_risk'] = bool(large_side_face_risk)
             metrics['medium_side_face_risk'] = bool(medium_side_face_risk)
-            large_side_face_turn_reject = (
-                face_w > 500 and
-                22.0 < abs(yaw) < 23.5 and
-                abs(roll) < 6.0 and
-                0.75 <= v_ratio < 0.86 and  # [2026-06-10 Fix] 0.88->0.86: Prevent strict rejection of micro-turns
-                current_ear > 0.20
-            )
-            medium_side_face_turn_reject = (
-                450 <= face_w < 500 and
-                24.5 < abs(yaw) < 24.8 and # [2026-06-10 Fix] 23.2->24.5: Relax threshold
-                abs(roll) < 6.0 and
-                0.85 <= v_ratio < 1.10 and
-                current_ear > 0.24
-            )
-            strict_large_side_face_turn_reject = (
-                face_w > 500 and
-                abs(yaw) > 24.0 and  # [2026-06-09 Fix] 22.0→24.0：Yaw 22~24°為微轉頭非側臉，用戶肣眼判斷為正視
-                abs(roll) < 6.0 and
-                v_ratio < 0.72 and
-                current_ear > 0.24
-            )
-            large_low_v_side_face_reject = (
-                face_w >= 540 and
-                10.0 < abs(yaw) < 18.0 and
-                v_ratio < 0.55 and
-                current_ear > 0.24
-            )
-            medium_low_v_side_face_reject = (
-                470 <= face_w < 540 and
-                16.0 < abs(yaw) < 23.5 and
-                abs(roll) < 6.0 and
-                v_ratio < 0.62 and
-                current_ear > 0.24 and
-                metrics.get('face_blur', {}).get("normalized_motion_blur", False)
-            )
-            metrics['large_side_face_turn_reject'] = bool(
-                large_side_face_turn_reject)
-            metrics['medium_side_face_turn_reject'] = bool(
-                medium_side_face_turn_reject)
-            metrics['strict_large_side_face_turn_reject'] = bool(
-                strict_large_side_face_turn_reject)
-            metrics['large_low_v_side_face_reject'] = bool(
-                large_low_v_side_face_reject)
-            metrics['medium_low_v_side_face_reject'] = bool(
-                medium_low_v_side_face_reject)
-            if large_side_face_turn_reject or strict_large_side_face_turn_reject or large_low_v_side_face_reject or medium_low_v_side_face_reject:
-                side_face_priority = 64 if medium_low_v_side_face_reject else 60
-                defer_quality_reject(
-                    side_face_priority, f"未正視鏡頭 (SideFaceGeometryV2 Yaw:{yaw:.1f}, V:{v_ratio:.2f})")
-            if medium_side_face_turn_reject:
-                defer_quality_reject(
-                    60, f"未正視鏡頭 (SideFaceGeometryV2 Yaw:{yaw:.1f}, V:{v_ratio:.2f})")
 
         # ---------------------------------------------------------
         # 3.2 閉眼檢查 (Eye Closure Check) - [2026-01-26 Fix]
@@ -1761,248 +1610,10 @@ class Comparison:
         # 層 2：0.10 ≤ EAR < 0.15 且 v_ratio < 0.60 → 閉眼+低頭 combo
         #   根因：13;27;24 (EAR=0.139, v=0.44) 需被攔截
         #   避免誤殺：11;20;43 陳志杰 (EAR=0.12, v_ratio 正常~0.8+) 不受影響
-        extreme_low_head_for_eye_check = metrics.get('v_ratio', 1.0) < 0.35
-        metrics['extreme_low_head_for_eye_check'] = bool(
-            extreme_low_head_for_eye_check)
-        if current_ear < 0.11 and not extreme_low_head_for_eye_check:
-            defer_quality_reject(
-                60, f"眼睛閉合 (EAR: {current_ear:.4f} < 0.11)")
-        if current_ear < 0.15 and v_ratio < 0.60 and not extreme_low_head_for_eye_check:
-            defer_quality_reject(
-                60, f"眼睛閉合+低頭 (EAR: {current_ear:.4f} < 0.15 & V-Ratio: {v_ratio:.2f} < 0.60)")
-        soft_closed_eye = (
-            current_ear < 0.14 and
-            v_ratio < 0.68 and
-            face_w >= 430 and
-            not extreme_low_head_for_eye_check and
-            abs(metrics.get('yaw', 0.0)) < 12.0 and
-            abs(metrics.get('roll_angle', 0.0)) < 8.0
-        )
-        metrics['soft_closed_eye'] = bool(soft_closed_eye)
-        if soft_closed_eye:
-            defer_quality_reject(
-                60, f"眼睛閉合 (SoftEAR: {current_ear:.4f})")
-
-        face_blur_metrics = metrics.get('face_blur', {})
-        motion_unstable_for_occlusion = (
-            face_w >= 430 and
-            80 <= face_blur_metrics.get('laplacian', 999.0) < 125 and
-            face_blur_metrics.get('tenengrad', 99999.0) < 2200 and
-            abs(metrics.get('yaw', 0.0)) > 15.0 and
-            abs(metrics.get('roll_angle', 0.0)) > 14.0 and
-            metrics.get('v_ratio', 1.0) >= 0.42 and
-            metrics.get('pitch', 0.0) > -20.0
-        )
-        metrics['motion_unstable_for_occlusion'] = bool(motion_unstable_for_occlusion)
-        if motion_unstable_for_occlusion:
-            defer_quality_reject(80, "影像模糊 (MotionBlur)")
-
-        pose_reject_pending = any(
-            any(token in msg for token in ("抬頭", "低頭", "未正視", "姿態不良"))
-            for _, msg in deferred_quality_rejects
-        )
-        metrics['pose_reject_pending'] = bool(pose_reject_pending)
-
-        # ---------------------------------------------------------
-        # 3.3 臉部特徵遮擋檢查
-        # ---------------------------------------------------------
-        # 放在模糊與姿態之後，避免轉頭/低頭/模糊造成的 landmark 失真
-        # 被誤命名成眼睛、鼻子或口鼻遮擋。
-        
-        hand_boxes = []
-        if face_w > 100 and frame_to_use is not None:
-            # system is FaceRecognitionSystem, mp_handler is stored per frame_num
-            mp_handler = self.system.mp_detectors.get(self.frame_num)
-            if mp_handler:
-                hand_boxes = mp_handler.detect_hands(frame_to_use)
-
-        if face_w > 100 and frame_to_use is not None and pose_reject_pending:
-            pre_pose_occlusion_metrics = analyze_face_occlusion(
-                frame_to_use, mesh_points=mesh_points, points=points, box=box,
-                gaze_status=gaze_status, hand_boxes=hand_boxes)
-            metrics['face_occlusion'] = pre_pose_occlusion_metrics
-            metrics['eye_occlusion'] = pre_pose_occlusion_metrics.get(
-                "eye_occlusion", {})
-            eye_reason = str(metrics['eye_occlusion'].get("reason", ""))
-            high_conf_pre_pose_eye_occlusion = (
-                pre_pose_occlusion_metrics.get("face_occluded", False) and
-                eye_reason in {
-                    "large_side_skin_eye_hand_cover",
-                    "large_center_skin_eye_hand_cover",
-                    "single_eye_skin_hand_cover",
-                    "both_eye_skin_hand_cover",
-                    "left_eye_side_angle_skin_cover",
-                    "right_eye_side_angle_skin_cover",
-                    "left_eye_bright_skin_cover",
-                    "right_eye_bright_skin_cover",
-                    "skin_feature_occlusion_over_deformation",
-                }
-            )
-            pre_pose_occlusion_reason = str(
-                pre_pose_occlusion_metrics.get("reason", ""))
-            high_conf_pre_pose_lower_occlusion = (
-                pre_pose_occlusion_metrics.get("face_occluded", False) and
-                pre_pose_occlusion_reason in {
-                    "skin_colored_nose_mouth_hand_cover",
-                    "skin_colored_palm_nose_mouth_cover",
-                    "skin_colored_palm_nose_mouth_tip_cover",
-                    "skin_colored_palm_mouth_cover",
-                    "skin_colored_palm_mouth_cover_lower_box",
-                    "skin_colored_mouth_cover",
-                    "skin_colored_lower_cover",
-                    "skin_like_lower_feature_loss",
-                }
-            )
-            metrics['high_conf_pre_pose_eye_occlusion'] = bool(
-                high_conf_pre_pose_eye_occlusion)
-            metrics['high_conf_pre_pose_lower_occlusion'] = bool(
-                high_conf_pre_pose_lower_occlusion)
-            if high_conf_pre_pose_eye_occlusion or high_conf_pre_pose_lower_occlusion:
-                face_occlusion_detail = describe_face_occlusion(
-                    pre_pose_occlusion_metrics)
-                metrics['face_occlusion_detail'] = face_occlusion_detail
-                defer_quality_reject(70, face_occlusion_detail["quality_msg"])
-            if pre_pose_occlusion_metrics.get("face_deformation", False):
-                defer_quality_reject(70, "臉部變形 (FaceDeformation)")
-
-        if face_w > 100 and frame_to_use is not None and not pose_reject_pending:
-            face_occlusion_metrics = analyze_face_occlusion(
-                frame_to_use, mesh_points=mesh_points, points=points, box=box,
-                gaze_status=gaze_status, hand_boxes=hand_boxes)
-            metrics['face_occlusion'] = face_occlusion_metrics
-            metrics['eye_occlusion'] = face_occlusion_metrics.get(
-                "eye_occlusion", {})
-            if (
-                face_occlusion_metrics.get("face_occluded", False) and
-                str(face_occlusion_metrics.get("reason", "")) ==
-                "skin_feature_occlusion_over_deformation"
-            ):
-                face_occlusion_detail = describe_face_occlusion(
-                    face_occlusion_metrics)
-                metrics['face_occlusion_detail'] = face_occlusion_detail
-                defer_quality_reject(70, face_occlusion_detail["quality_msg"])
-            if face_occlusion_metrics.get("face_deformation", False):
-                defer_quality_reject(70, "臉部變形 (FaceDeformation)")
-            if face_occlusion_metrics.get("face_occluded", False):
-                face_occlusion_detail = describe_face_occlusion(
-                    face_occlusion_metrics)
-                metrics['face_occlusion_detail'] = face_occlusion_detail
-                defer_quality_reject(70, face_occlusion_detail["quality_msg"])
-            eye_band_metrics = metrics.get('eye_occlusion', {}).get(
-                "eye_band", {})
-            left_eye_metrics = metrics.get('eye_occlusion', {}).get(
-                "left_eye", {})
-            right_eye_metrics = metrics.get('eye_occlusion', {}).get(
-                "right_eye", {})
-            nose_metrics = face_occlusion_metrics.get("nose_region", {})
-            mouth_metrics = face_occlusion_metrics.get("mouth_region", {})
-            face_region_metrics = face_occlusion_metrics.get("face_region", {})
-            central_dark_strap_occlusion = (
-                face_w >= 430 and
-                abs(metrics.get('pitch', 0.0)) < 12.0 and
-                abs(metrics.get('yaw', 0.0)) < 16.0 and
-                abs(metrics.get('roll_angle', 0.0)) < 8.0 and
-                0.70 < metrics.get('v_ratio', 1.0) < 1.25 and
-                nose_metrics.get("dark_ratio", 0.0) > 0.42 and
-                nose_metrics.get("skin_ratio", 1.0) < 0.82 and
-                mouth_metrics.get("skin_ratio", 1.0) < 0.86 and
-                eye_band_metrics.get("skin_ratio", 0.0) > 0.80 and
-                nose_metrics.get("mean_y", 255.0) < face_region_metrics.get("mean_y", 0.0) - 12.0
-            )
-            metrics['central_dark_strap_occlusion'] = bool(
-                central_dark_strap_occlusion)
-            if central_dark_strap_occlusion:
-                defer_quality_reject(70, "臉部遮擋 (FaceOcclusion)")
-            visual_eye_skin_occlusion = (
-                current_ear < 0.155 and
-                430 <= face_w < 500 and
-                abs(metrics.get('pitch', 0.0)) < 10.0 and
-                abs(metrics.get('yaw', 0.0)) < 12.0 and
-                abs(metrics.get('roll_angle', 0.0)) < 6.0 and
-                eye_band_metrics.get("skin_ratio", 0.0) > 0.93 and
-                eye_band_metrics.get("edge_density", 0.0) > 0.050 and
-                max(left_eye_metrics.get("bright_ratio", 1.0),
-                    right_eye_metrics.get("bright_ratio", 1.0)) < 0.012 and
-                face_occlusion_metrics.get("near_face_skin_side_adjacent", False) and
-                face_occlusion_metrics.get("near_face_skin_component_ratio", 0.0) > 0.25
-            )
-            if visual_eye_skin_occlusion:
-                metrics['visual_eye_skin_occlusion'] = True
-                return 0.0, "眼部遮擋 (EyeOcclusionBoth)", metrics
-            side_hand_closed_eye_occlusion = (
-                face_w >= 540 and
-                current_ear < 0.13 and
-                abs(metrics.get('pitch', 0.0)) <= 8.0 and
-                abs(metrics.get('yaw', 0.0)) <= 14.0 and
-                abs(metrics.get('roll_angle', 0.0)) <= 10.0 and
-                face_occlusion_metrics.get("near_face_skin_side_adjacent", False) and
-                face_occlusion_metrics.get("near_face_dark_side_adjacent", False) and
-                0.08 <= face_occlusion_metrics.get(
-                    "near_face_skin_component_ratio", 0.0) <= 0.28 and
-                eye_band_metrics.get("skin_ratio", 0.0) > 0.90 and
-                eye_band_metrics.get("dark_ratio", 1.0) < 0.15 and
-                eye_band_metrics.get("edge_density", 1.0) < 0.020 and
-                face_occlusion_metrics.get("lower_box_region", {}).get(
-                    "dark_ratio", 0.0) > 0.28
-            )
-            metrics['side_hand_closed_eye_occlusion'] = bool(
-                side_hand_closed_eye_occlusion)
-            if side_hand_closed_eye_occlusion:
-                return 0.0, "臉部遮擋 (FaceOcclusion)", metrics
-            front_face_hand_occlusion = (
-                -20.0 < metrics.get('pitch', 0.0) < -15.0 and
-                abs(metrics.get('yaw', 0.0)) < 12.0 and
-                0.42 < metrics.get('v_ratio', 1.0) < 0.56 and
-                430 <= face_w < 520 and
-                face_occlusion_metrics.get("near_face_skin_component_ratio", 0.0) > 0.34 and
-                face_occlusion_metrics.get("near_face_skin_vertical_overlap_ratio", 0.0) > 0.85 and
-                abs(left_eye_metrics.get("mean_y", 0.0) -
-                    right_eye_metrics.get("mean_y", 0.0)) > 30.0
-            )
-            if front_face_hand_occlusion:
-                metrics['front_face_hand_occlusion'] = True
-                defer_quality_reject(70, "臉部遮擋 (FaceOcclusion)")
-            visual_eye_closed = (
-                current_ear < 0.145 and
-                face_w >= 430 and
-                v_ratio < 0.85 and
-                eye_band_metrics.get("skin_ratio", 0.0) > 0.94 and
-                eye_band_metrics.get("dark_ratio", 1.0) < 0.12
-            )
-            metrics['visual_eye_closed'] = bool(visual_eye_closed)
-            if visual_eye_closed:
-                defer_quality_reject(60, f"眼睛閉合 (VisualEAR: {current_ear:.4f})")
-            squint_eye_closed = (
-                face_w >= 430 and
-                current_ear < 0.20 and
-                v_ratio < 0.72 and
-                abs(metrics.get('pitch', 0.0)) < 13.0 and
-                abs(metrics.get('yaw', 0.0)) < 10.0 and
-                abs(metrics.get('roll_angle', 0.0)) < 7.0 and
-                0.78 <= eye_band_metrics.get("skin_ratio", 0.0) < 0.91 and
-                eye_band_metrics.get("dark_ratio", 0.0) > 0.28 and
-                eye_band_metrics.get("laplacian", 999.0) < 55.0 and
-                eye_band_metrics.get("edge_density", 1.0) < 0.065 and
-                max(left_eye_metrics.get("bright_ratio", 1.0),
-                    right_eye_metrics.get("bright_ratio", 1.0)) < 0.015 and
-                not face_occlusion_metrics.get("near_face_skin_side_adjacent", False)
-            )
-            metrics['squint_eye_closed'] = bool(squint_eye_closed)
-            if squint_eye_closed:
-                defer_quality_reject(60, f"眼睛閉合 (SquintEAR: {current_ear:.4f})")
-
-        if backlight_reject_msg:
-            # Face light interference is secondary; pose/occlusion/blur should
-            # explain common false positives first.
-            deferred_quality_rejects.append((40, backlight_reject_msg))
-
-        if deferred_quality_rejects:
-            deferred_quality_rejects.sort(key=lambda item: item[0], reverse=True)
-            metrics['deferred_quality_rejects'] = [
-                {"priority": priority, "msg": msg}
-                for priority, msg in deferred_quality_rejects
-            ]
-            return 0.0, deferred_quality_rejects[0][1], metrics
+        if current_ear < 0.11:
+            return 0.0, f"眼睛閉合 (EAR: {current_ear:.4f} < 0.11)", metrics
+        if current_ear < 0.15 and v_ratio < 0.60:
+            return 0.0, f"眼睛閉合+低頭 (EAR: {current_ear:.4f} < 0.15 & V-Ratio: {v_ratio:.2f} < 0.60)", metrics
 
         # ---------------------------------------------------------
         # 4. 臉部區域清晰度檢查 (ROI Blur Detection)
@@ -2044,48 +1655,14 @@ class Comparison:
 
         return quality_score, "Pass", metrics
 
-    def _is_success_voice_active(self, now=None):
-        token = self.display_state.get('voice_token')
-        if not token:
-            return False
-        speaker = getattr(self.system, "speaker", None)
-        if speaker is None or not hasattr(speaker, "is_token_active"):
-            return False
-        if now is None:
-            now = time.time()
-        if now >= self.display_state.get('max_hold_until', 0.0):
-            return False
-        return bool(speaker.is_token_active(token))
-
-    def _display_state_can_clear(self, now=None):
-        if now is None:
-            now = time.time()
-        if self.display_state.get('person_id') == 'None':
-            return True
-        if now < self.display_state.get('min_hold_until', 0.0):
-            return False
-        if self._is_success_voice_active(now):
-            return False
-        return True
-
-    def _update_display_state(self, person_id, voice_token=None):
+    def _update_display_state(self, person_id):
         """更新當前顯示的人員ID和時間"""
-        now = time.time()
-        previous_person_id = self.display_state.get('person_id')
         self.display_state['person_id'] = person_id
-        self.display_state['last_update'] = now
-        if person_id == 'None':
-            self.display_state['voice_token'] = None
-            self.display_state['min_hold_until'] = 0.0
-            self.display_state['max_hold_until'] = 0.0
-        else:
-            if voice_token is not None:
-                self.display_state['voice_token'] = voice_token
-            elif previous_person_id != person_id:
-                self.display_state['voice_token'] = None
-            self.display_state['min_hold_until'] = now + self.DISPLAY_STATE_HOLD_SECONDS
-            self.display_state['max_hold_until'] = now + self.DISPLAY_STATE_MAX_HOLD_SECONDS
+        self.display_state['last_update'] = time.time()
         self.system.state.same_class[self.frame_num] = person_id
+        notices = getattr(self.system.state, "hazard_notices", None)
+        if notices:
+            notices[self.frame_num].set_person(person_id)
         # [2026-03-10 Fix] Do NOT reset clothes[] here — it causes a race condition
         # where Detector sets clothes=True but this timer-based reset clobbers it
         # before Comparison/main_camera can read it, resulting in perpetual "請正確著裝".
@@ -2097,9 +1674,7 @@ class Comparison:
 
     def _clear_recognition_state(self):
         self._clear_gray_zone_state()
-        now = time.time()
-        if (self.display_state['person_id'] != 'None' or self.system.state.same_class[self.frame_num] != "None") and \
-           self._display_state_can_clear(now):
+        if self.display_state['person_id'] != 'None' or self.system.state.same_class[self.frame_num] != "None":
             self._update_display_state('None')
         self.system.state.same_people[self.frame_num] = 0.0
         self.system.state.same_zscore[self.frame_num] = 0.0
@@ -2110,13 +1685,20 @@ class Comparison:
             self.system.state.success_metadata[self.frame_num] = None
 
     def _clothes_gate_required(self):
-        return self.frame_num == 0 and (CONFIG.get("Clothes_detection", False) or CONFIG.get("Clothes_show", False))
+        if self.frame_num != 0 or not CONFIG.get("Clothes_detection", False):
+            return False
+        schedule_conf = CONFIG.get("Schedule", {})
+        if schedule_conf.get("enabled", False):
+            try:
+                result = is_schedule_entry_active(schedule_conf)
+                return True if result is None else result
+            except Exception as e:
+                LOGGER.error(f"Schedule comparison logic error: {e}")
+                return True
+        return True
 
     def _clothes_gate_is_fresh(self):
-        return bool(
-            getattr(self.system.state, "clothes_gate_pass", False) and
-            time.time() - getattr(self.system.state, "clothes_gate_time", 0.0) <= 0.5
-        )
+        return clothes_gate_is_fresh(self.system)
 
     def face_comparison(self):
         """
@@ -2134,12 +1716,14 @@ class Comparison:
         while not self.stop_threads:
             # 動態調整頻率
             time.sleep(self.system.state.comparison_interval)
+            if getattr(self.system, "health", None) is not None:
+                self.system.health.pulse(f"comparison:{self.frame_num}")
             now = time.time()
 
             # [2026-02-11 Fix] Ensure display state is cleared even if no face is detected (frame_data is None)
             # This solves the issue where the sidebar avatar persists until the next detection event.
             if self.display_state['person_id'] != 'None' and \
-               self._display_state_can_clear(now):
+               now - self.display_state['last_update'] > self.DISPLAY_STATE_HOLD_SECONDS:
                 self._update_display_state('None')
 
             # [2026-01-11 Fix] 原子讀取打包數據
@@ -2175,9 +1759,7 @@ class Comparison:
                 continue
 
             # 取得畫面尺寸 (用於置中與邊界檢查)
-            frame_curr = _frame.copy()
-            _frame = frame_curr
-            self.system.state.frame_mtcnn[self.frame_num] = frame_curr
+            frame_curr = _frame
             frame_h, frame_w, _ = frame_curr.shape
 
             camera_name = CAM_NAME_MAP.get(
@@ -2239,7 +1821,8 @@ class Comparison:
             is_staff_displaying = (
                 self.display_state['person_id'] != 'None' and
                 self.display_state['person_id'] != '__VISITOR__' and
-                not self._display_state_can_clear(now)
+                (now - self.display_state['last_update']
+                 < self.DISPLAY_STATE_HOLD_SECONDS)
             )
 
             if face_width < min_face_threshold:
@@ -2272,7 +1855,7 @@ class Comparison:
                         if not is_staff_displaying:
                             self.system.state.hint_text[self.frame_num] = "請靠近鏡頭"
                             self.hint_clear_time = now + 2.0
-                            self.system.speaker.say(
+                            self._say_hint(
                                 "請靠近鏡頭", "hint_closer", priority=2)
 
                 continue
@@ -2280,7 +1863,7 @@ class Comparison:
             if face_width >= CONFIG["max_face"]:
                 if not is_staff_displaying:
                     self.system.state.hint_text[self.frame_num] = "請稍微後退"
-                    self.system.speaker.say(
+                    self._say_hint(
                         "請稍微後退", "hint_move_back", priority=2)
                     self.hint_clear_time = time.time() + 1.5
                     if self.display_state['person_id'] != 'None':
@@ -2289,8 +1872,7 @@ class Comparison:
 
             # 檢查人臉品質 (同步版)
             quality_score, quality_msg, quality_metrics = self.check_face_quality(
-                _box, _points, frame_w, frame_h, _gaze_status,
-                mesh_points=_packet_meta.get("mesh_points"))
+                _box, _points, frame_w, frame_h, _gaze_status)
             quality_metrics["low_light"] = low_light_metrics
             quality_metrics["low_light_enhanced"] = low_light_enhanced
 
@@ -2321,7 +1903,7 @@ class Comparison:
                         snapshot = _frame
                         if snapshot is not None:
                             save_reason = (
-                                "FaceLightInterference_光線影響"
+                                "BacklightGlare_背後光源過強"
                                 if is_backlight_quality else quality_msg
                             )
                             saved_path = self._save_potential_miss_image(
@@ -2345,10 +1927,36 @@ class Comparison:
                 if is_staff_displaying:
                     continue  # 免死金牌
 
-                hint_text, voice_text, voice_key = self._quality_hint_payload(
-                    quality_msg, quality_metrics)
-                self.system.state.hint_text[self.frame_num] = hint_text
-                self.system.speaker.say(voice_text, voice_key, priority=2)
+                if "低頭" in quality_msg:
+                    self.system.state.hint_text[self.frame_num] = "請抬頭"
+                    self._say_hint("請抬頭", "hint_look_up", priority=2)
+                elif "抬頭" in quality_msg:
+                    self.system.state.hint_text[self.frame_num] = "請低頭"
+                    self._say_hint(
+                        "請低頭", "hint_look_down", priority=2)
+                elif "未置中" in quality_msg:
+                    self.system.state.hint_text[self.frame_num] = "請站到中間"
+                    self._say_hint("請站到中間", "hint_center", priority=2)
+                elif "完整露出" in quality_msg or "FaceBoundaryClipped" in quality_msg or "特徵點被切除" in quality_msg:
+                    self.system.state.hint_text[self.frame_num] = "請完整露出臉部"
+                    self._say_hint(
+                        "請完整露出臉部", "hint_face_visible", priority=2)
+                elif "斜視" in quality_msg or "未正視" in quality_msg or "側臉" in quality_msg or "影像模糊" in quality_msg:
+                    self.system.state.hint_text[self.frame_num] = "請正視鏡頭"
+                    self._say_hint(
+                        "請正視鏡頭", "hint_look_straight", priority=2)
+                elif "光線直射" in quality_msg:
+                    self.system.state.hint_text[self.frame_num] = "光線直射 請遮擋"
+                    self._say_hint(
+                        "光線直射請遮擋", "hint_sunset", priority=2)
+                elif "背後光源" in quality_msg or "BacklightGlare" in quality_msg:
+                    self.system.state.hint_text[self.frame_num] = "請遮擋背後光源"
+                    self._say_hint(
+                        "請遮擋背後光源", "hint_backlight", priority=2)
+                else:
+                    self.system.state.hint_text[self.frame_num] = "請對準鏡頭"
+                    self._say_hint(
+                        "請對準鏡頭", "hint_occlusion", priority=2)
 
                 self.hint_clear_time = now + 1.0
                 continue
@@ -2466,65 +2074,6 @@ class Comparison:
                             face_blur_metrics.get('laplacian', 999) < 30 and
                             face_blur_metrics.get('tenengrad', 99999) < 900
                         )
-                        feature_low_texture_quality_risk = (
-                            face_blur_metrics.get('feature_low_texture_quality_risk', False) or
-                            face_blur_metrics.get('wet_lens_low_texture_quality_risk', False)
-                        )
-                        face_occlusion_metrics = quality_metrics.get('face_occlusion', {})
-                        eye_metrics = quality_metrics.get('eye_occlusion', {})
-                        eye_band_metrics = eye_metrics.get('eye_band', {}) if isinstance(eye_metrics, dict) else {}
-                        mouth_metrics = face_occlusion_metrics.get('mouth_region', {}) if isinstance(face_occlusion_metrics, dict) else {}
-                        lower_box_metrics = face_occlusion_metrics.get('lower_box_region', {}) if isinstance(face_occlusion_metrics, dict) else {}
-                        face_region_metrics = face_occlusion_metrics.get('face_region', {}) if isinstance(face_occlusion_metrics, dict) else {}
-                        regional_low_texture_quality_risk = (
-                            face_width >= 430 and
-                            (
-                                (
-                                    eye_band_metrics.get('skin_ratio', 0.0) > 0.98 and
-                                    eye_band_metrics.get('laplacian', 999.0) < 18.0 and
-                                    eye_band_metrics.get('edge_density', 1.0) < 0.020 and
-                                    mouth_metrics.get('laplacian', 999.0) < 20.0
-                                ) or (
-                                    eye_band_metrics.get('skin_ratio', 0.0) > 0.90 and
-                                    eye_band_metrics.get('dark_ratio', 1.0) < 0.16 and
-                                    mouth_metrics.get('laplacian', 999.0) < 10.0 and
-                                    lower_box_metrics.get('laplacian', 999.0) < 25.0 and
-                                    face_blur_metrics.get('laplacian', 999.0) < 35.0
-                                ) or (
-                                    lower_box_metrics.get('dark_ratio', 0.0) > 0.50 and
-                                    face_region_metrics.get('dark_ratio', 0.0) > 0.30
-                                )
-                            )
-                        )
-                        direct_low_texture_recognition_reject = False
-                        if direct_low_texture_recognition_reject:
-                            quality_metrics['direct_low_texture_recognition_reject'] = True
-                            quality_metrics['regional_low_texture_quality_risk'] = bool(
-                                regional_low_texture_quality_risk)
-                            quality_metrics['feature_low_texture_quality_risk'] = bool(
-                                feature_low_texture_quality_risk)
-                            quality_metrics['recognition_reject_reason'] = "recognition_低紋理辨識風險_(LowTextureRecognitionRisk)"
-                            LOGGER.info(
-                                f"[{camera_name}][辨識過濾] 低紋理辨識風險 DirectLowTexture - 拒絕辨識")
-                            if face_width >= min_face_threshold and now - self.last_potential_miss_log_time > 1.0:
-                                try:
-                                    snapshot = _frame
-                                    if snapshot is not None:
-                                        reason_str = quality_metrics['recognition_reject_reason']
-                                        saved_path = self._save_potential_miss_image(
-                                            snapshot, face_width, min_face_threshold, camera_name, reason=reason_str)
-                                        if saved_path:
-                                            self._save_potential_miss_json(
-                                                saved_path, quality_metrics, reason_str,
-                                                frame=snapshot, packet_meta=_packet_meta, box=_box)
-                                        self.last_potential_miss_log_time = now
-                                except:
-                                    pass
-
-                            self._show_unrecognized_hint(
-                                now, camera_name, "LowTextureRecognitionRisk",
-                                confidence, z_score, gap)
-                            continue
                         mid_texture_ambiguous = (
                             400 <= face_width < 430 and
                             20 <= face_blur_metrics.get('laplacian', 999) < 30 and
@@ -2541,15 +2090,9 @@ class Comparison:
                             gap < 0.02 and
                             z_score < 1.8
                         )
-                        low_texture_ambiguous = (low_texture_face or feature_low_texture_quality_risk or regional_low_texture_quality_risk) and (
-                            (gap < 0.05 and z_score < 2.0) or
-                            (430 <= face_width < 500 and confidence < 0.75 and gap < 0.08 and z_score < 2.0) or
-                            (face_width > 500 and confidence < 0.80 and gap < 0.08 and z_score < 1.8)
-                        )
-                        face_detail_occlusion_weak_separation = (
-                            low_texture_ambiguous and
-                            feature_low_texture_quality_risk and
-                            face_width >= 540
+                        low_texture_ambiguous = low_texture_face and (
+                            (gap < 0.05 and z_score < 1.8) or
+                            (face_width > 500 and confidence < 0.80 and gap < 0.08)
                         )
                         eye_closed_ambiguous = (
                             quality_metrics.get('ear', 1.0) < 0.15 and
@@ -2560,7 +2103,7 @@ class Comparison:
                         top_edge_ambiguous = (
                             face_width >= 500 and
                             quality_metrics.get('face_top_px', 999.0) < 20.0 and
-                            confidence >= 0.77 and
+                            confidence >= 0.78 and
                             gap < 0.05
                         )
                         motion_blur_weak_separation = (
@@ -2582,14 +2125,14 @@ class Comparison:
                         )
                         if motion_blur_quality_reject:
                             quality_metrics['motion_blur_quality_reject'] = True
-                            quality_metrics['recognition_reject_reason'] = "recognition_動態模糊辨識風險_(MotionBlurQuality)"
+                            quality_metrics['quality_reject_reason'] = "quality_影像模糊_(MotionBlurQuality)"
                             LOGGER.info(
-                                f"[{camera_name}][辨識過濾] 動態模糊辨識風險 MotionBlurQuality - 拒絕辨識")
+                                f"[{camera_name}][畫質過濾] 影像模糊 MotionBlurQuality - 拒絕辨識")
                             if face_width >= min_face_threshold and now - self.last_potential_miss_log_time > 1.0:
                                 try:
                                     snapshot = _frame
                                     if snapshot is not None:
-                                        reason_str = quality_metrics['recognition_reject_reason']
+                                        reason_str = quality_metrics['quality_reject_reason']
                                         saved_path = self._save_potential_miss_image(
                                             snapshot, face_width, min_face_threshold, camera_name, reason=reason_str)
                                         if saved_path:
@@ -2614,11 +2157,7 @@ class Comparison:
                         ):
                             gap_threshold = max(
                                 gap_threshold,
-                                0.08 if (
-                                    face_width > 500 or
-                                    side_face_ambiguous or
-                                    (low_texture_ambiguous and confidence < 0.75 and z_score < 2.0)
-                                ) else 0.05,
+                                0.08 if face_width > 500 or side_face_ambiguous else 0.05,
                                 0.06 if eye_closed_ambiguous else 0.0,
                                 0.05 if top_edge_ambiguous else 0.0,
                                 0.06 if motion_blur_weak_separation else 0.0)
@@ -2634,37 +2173,20 @@ class Comparison:
                                 top_edge_ambiguous)
                             quality_metrics['motion_blur_weak_separation'] = bool(
                                 motion_blur_weak_separation)
-                            quality_metrics['feature_low_texture_quality_risk'] = bool(
-                                feature_low_texture_quality_risk)
-                            quality_metrics['face_detail_occlusion_weak_separation'] = bool(
-                                face_detail_occlusion_weak_separation)
-                            quality_metrics['regional_low_texture_quality_risk'] = bool(
-                                regional_low_texture_quality_risk)
 
-                        same_id_gap_allowed = top2_same_id and not (
-                            low_texture_ambiguous or
-                            mid_texture_ambiguous or
-                            eye_closed_ambiguous or
-                            top_edge_ambiguous or
-                            motion_blur_weak_separation
-                        )
-                        if not same_id_gap_allowed and gap < gap_threshold:
+                        if not top2_same_id and gap < gap_threshold:
                             LOGGER.info(
                                 f"[{camera_name}][Gap過濾] 分數過於接近 (Gap: {gap:.4f} < {gap_threshold}) - 拒絕辨識")
                             if eye_closed_ambiguous:
-                                quality_metrics['recognition_reject_reason'] = "recognition_眼睛閉合辨識風險_(AmbiguousEAR)"
+                                quality_metrics['quality_reject_reason'] = "quality_眼睛閉合_(AmbiguousEAR)"
                             elif top_edge_ambiguous:
-                                quality_metrics['recognition_reject_reason'] = "recognition_頂部邊界辨識風險_(TopEdgeAmbiguous)"
+                                quality_metrics['quality_reject_reason'] = "quality_影像模糊_(TopEdgeAmbiguous)"
                             elif motion_blur_weak_separation:
-                                quality_metrics['recognition_reject_reason'] = "recognition_動態模糊辨識風險_(MotionBlurWeakSeparation)"
+                                quality_metrics['quality_reject_reason'] = "quality_影像模糊_(MotionBlurWeakSeparation)"
                             elif mid_texture_ambiguous:
-                                quality_metrics['recognition_reject_reason'] = "recognition_低紋理辨識風險_(BlurFace)"
-                            elif face_detail_occlusion_weak_separation:
-                                quality_metrics['recognition_reject_reason'] = "recognition_臉部細節辨識風險_(FaceDetailOcclusion)"
-                            elif low_texture_ambiguous:
-                                quality_metrics['recognition_reject_reason'] = "recognition_低紋理辨識風險_(LowTextureWeakSeparation)"
+                                quality_metrics['quality_reject_reason'] = "quality_影像模糊_(BlurFace)"
                             elif side_face_ambiguous:
-                                quality_metrics['recognition_reject_reason'] = "recognition_未正視辨識風險_(SideFaceAmbiguous)"
+                                quality_metrics['quality_reject_reason'] = "quality_未正視鏡頭_(SideFaceAmbiguous)"
 
                             # [2026-01-30 Feature] 潛在失敗數據收集 (Gap Fail)
                             if face_width >= min_face_threshold and now - self.last_potential_miss_log_time > 1.0:
@@ -2672,7 +2194,7 @@ class Comparison:
                                     snapshot = _frame
                                     if snapshot is not None:
                                         reason_str = quality_metrics.get(
-                                            'recognition_reject_reason') or f"Gap_Fail_{gap:.4f}"
+                                            'quality_reject_reason') or f"Gap_Fail_{gap:.4f}"
                                         saved_path = self._save_potential_miss_image(
                                             snapshot, face_width, min_face_threshold, camera_name, reason=reason_str)
                                         if saved_path:
@@ -2812,7 +2334,7 @@ class Comparison:
                     self.system.state.success_snapshot[self.frame_num] = (
                         frame_curr.copy(), success_meta)
 
-                    self._update_display_state(predicted_id, voice_token=predicted_id)
+                    self._update_display_state(predicted_id)
 
                     # 辨識成功，播放音效與打卡
                     # [2026-01-08 Refactor] 統一使用新的打卡邏輯
@@ -2831,7 +2353,7 @@ class Comparison:
                     self.system.state.same_width[self.frame_num] = int(
                         face_width)
                 else:
-                    self._update_display_state(predicted_id, voice_token=predicted_id)
+                    self._update_display_state(predicted_id)
                     last_trigger = self.last_api_trigger_time.get(
                         predicted_id, 0)
                     if now - last_trigger > 3.0:

@@ -14,6 +14,7 @@ import cv2
 from PIL import Image, ImageDraw, ImageEnhance
 
 from init.log import LOGGER
+from init.hazard_notice import post_checked_recognition
 
 with open(os.path.join(os.path.dirname(__file__), "../config.json"), "r", encoding="utf-8") as json_file:
     CONFIG = json.load(json_file)
@@ -22,6 +23,46 @@ API = config.API(str(CONFIG["Server"]["API_url"]), int(CONFIG["Server"]["locatio
 API_QUEUE_TTL_SECONDS = 24 * 60 * 60
 API_QUEUE_PATH = os.path.abspath(os.path.join(
     os.path.dirname(__file__), "../data/pending_api_calls.json"))
+CLOTHES_GATE_HOLD_SECONDS = 2.0
+
+
+def clothes_gate_hold_seconds():
+    try:
+        return max(0.1, float(CONFIG.get("Clothes_gate_hold_seconds", CLOTHES_GATE_HOLD_SECONDS)))
+    except (TypeError, ValueError):
+        return CLOTHES_GATE_HOLD_SECONDS
+
+
+def clothes_gate_is_fresh(system, now=None):
+    now = time.time() if now is None else now
+    gate_time = getattr(system.state, "clothes_gate_time", 0.0)
+    return bool(
+        getattr(system.state, "clothes_gate_pass", False) and
+        now - gate_time <= clothes_gate_hold_seconds()
+    )
+
+
+def apply_clothes_gate_hold(system, clothes_state, now=None):
+    now = time.time() if now is None else now
+    clothes_state = list(clothes_state)
+    passed_now = bool(clothes_state[0] and clothes_state[2])
+
+    if passed_now:
+        system.state.clothes_gate_pass = True
+        system.state.clothes_gate_time = now
+        system.state.clothes = clothes_state
+        return True
+
+    if clothes_gate_is_fresh(system, now):
+        clothes_state[0] = True
+        clothes_state[2] = True
+        system.state.clothes = clothes_state
+        return True
+
+    system.state.clothes_gate_pass = False
+    system.state.clothes_gate_time = 0.0
+    system.state.clothes = clothes_state
+    return False
 
 
 def frame_hash(frame):
@@ -115,6 +156,69 @@ def remove_old_files(directory, n=2000, m=100):
     else:
         print("No need to delete files.")
 
+
+def _parse_schedule_time(value):
+    value = str(value or "00:00")
+    if value.count(":") == 1:
+        value += ":00"
+    return datetime.datetime.strptime(value, "%H:%M:%S").time()
+
+
+def is_schedule_entry_active(schedule_conf, now_time=None):
+    """Return True for entry mode, False for exit mode, or None when disabled."""
+    if not schedule_conf.get("enabled", False):
+        return None
+
+    mode = schedule_conf.get("mode", "schedule")
+    if mode == "always_in":
+        return True
+    if mode == "always_out":
+        return False
+
+    now_time = now_time or datetime.datetime.now().time()
+    periods = schedule_conf.get("in_periods", [])
+    if not periods and "in_start" in schedule_conf:
+        periods = [{
+            "start": schedule_conf.get("in_start", "06:00"),
+            "end": schedule_conf.get("in_end", "17:00"),
+        }]
+
+    for period in periods:
+        start_time = _parse_schedule_time(period.get("start", "00:00"))
+        end_time = _parse_schedule_time(period.get("end", "00:00"))
+        if start_time <= end_time:
+            if start_time <= now_time <= end_time:
+                return True
+        elif start_time <= now_time or now_time <= end_time:
+            return True
+    return False
+
+
+def is_schedule_voice_prefix_enabled(config_data=None):
+    config_data = config_data or CONFIG
+    return bool(config_data.get("Schedule", {}).get("enabled", False))
+
+
+def camera_voice_prefix(camera_num, config_data=None):
+    config_data = config_data or CONFIG
+    prefixes = config_data.get("camera_voice_prefix", {})
+    if isinstance(prefixes, dict):
+        return str(prefixes.get(str(camera_num), prefixes.get(camera_num, ""))).strip()
+    if isinstance(prefixes, list) and 0 <= camera_num < len(prefixes):
+        return str(prefixes[camera_num]).strip()
+    return ""
+
+
+def prefixed_hint_voice(text, filename, camera_num, config_data=None):
+    if not is_schedule_voice_prefix_enabled(config_data):
+        return text, filename
+
+    prefix = camera_voice_prefix(camera_num, config_data)
+    if not prefix:
+        return text, filename
+    return f"{prefix} {text}", f"{filename}_cam{camera_num}"
+
+
 def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
     """
     根據攝影機與時間控制簽到/簽離邏輯，並執行 API 上傳與語音播放。
@@ -149,43 +253,9 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
     schedule_conf = CONFIG.get("Schedule", {})
     schedule_active = False
     
-    if schedule_conf.get("enabled", False) and n:
+    if schedule_conf.get("enabled", False):
         try:
-            # Use local time
-            now_dt = datetime.datetime.now()
-            now_time = now_dt.time()
-            
-            is_in_period = False
-            
-            # Support multiple periods (Prioritize new list format)
-            periods = schedule_conf.get("in_periods", [])
-            if not periods:
-                # Fallback to legacy single period
-                start_str = schedule_conf.get("in_start", "06:00")
-                end_str = schedule_conf.get("in_end", "17:00")
-                periods = [{"start": start_str, "end": end_str}]
-            
-            for period in periods:
-                start_str = period.get("start", "00:00")
-                end_str = period.get("end", "00:00")
-                
-                s_str = start_str if start_str.count(':') == 2 else start_str + ':00'
-                e_str = end_str if end_str.count(':') == 2 else end_str + ':00'
-                start_time = datetime.datetime.strptime(s_str, "%H:%M:%S").time()
-                end_time = datetime.datetime.strptime(e_str, "%H:%M:%S").time()
-                
-                # Check if current time is within this period
-                if start_time <= end_time:
-                    if start_time <= now_time <= end_time:
-                        is_in_period = True
-                        break
-                else:
-                    # Cross-midnight case
-                    if start_time <= now_time or now_time <= end_time:
-                        is_in_period = True
-                        break
-                
-            if is_in_period:
+            if is_schedule_entry_active(schedule_conf):
                 is_check_in_action = True
             else:
                 is_check_out_action = True
@@ -193,8 +263,6 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             schedule_active = True
         except Exception as e:
             LOGGER.error(f"Schedule Logic Error: {e}")
-    elif schedule_conf.get("enabled", False):
-        LOGGER.debug(f"Schedule ignored in dual-camera mode for camera_num={camera_num}")
 
     if not schedule_active:
         if n:  # 單鏡頭模式：根據狀態自動判斷
@@ -211,18 +279,28 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
                 LOGGER.warning(f"Unexpected camera_num {camera_num} in double-camera mode; defaulting to exit")
                 is_check_out_action = True
 
-    if (CONFIG.get("Clothes_detection", False) or CONFIG.get("Clothes_show", False)) and (n or camera_num == 0):
-        clothes_gate_ok = bool(
-            getattr(system.state, "clothes_gate_pass", False) and
-            time.time() - getattr(system.state, "clothes_gate_time", 0.0) <= 0.5
-        )
+    if CONFIG.get("Clothes_detection", False) and is_check_in_action:
+        now = time.time()
+        clothes_gate_ok = clothes_gate_is_fresh(system, now)
         if not clothes_gate_ok:
+            gate_time = getattr(system.state, "clothes_gate_time", 0.0)
+            gate_age = now - gate_time if gate_time else None
+            clothes_state = getattr(system.state, "clothes", [False, False, False])
             LOGGER.info(
-                f"[服裝硬閘] staff_id={staff_id} 已辨識但未同時通過背心與安全帽，取消刷入/開門"
+                f"[服裝硬閘] staff_id={staff_id} 已辨識但未同時通過背心與安全帽，取消刷入/開門 "
+                f"clothes={clothes_state} gate_pass={getattr(system.state, 'clothes_gate_pass', False)} "
+                f"gate_age={gate_age}"
             )
             return leave
 
     LOGGER.info(f"check_in_out: staff_id={staff_id}, camera_num={camera_num}, n_single={n}, schedule_active={schedule_active}, in_action={is_check_in_action}, out_action={is_check_out_action}")
+
+    hazard_context = None
+    notices = getattr(system.state, "hazard_notices", None)
+    if notices and (is_check_in_action or is_check_out_action):
+        hazard_context = notices[camera_num].begin(staff_id, 'in' if is_check_in_action else 'out')
+        if hazard_context:
+            hazard_context["camera_num"] = camera_num
 
     # 執行簽到
     if is_check_in_action:
@@ -238,7 +316,8 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             callback=log_api_result,
             system=system,
             staff_id=staff_id,
-            action='in'
+            action='in',
+            hazard_context=hazard_context,
         )
         # 語音播報：簽到成功為最高優先權 (Priority=1)，可插播提示語音，但會排隊等待其他簽到語音
         system.speaker.say(f"{staff_name}{CONFIG['say']['in']}", staff_name + "_in", priority=1, token=staff_id)
@@ -257,7 +336,8 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             callback=log_api_result,
             system=system,
             staff_id=staff_id,
-            action='out'
+            action='out',
+            hazard_context=hazard_context,
         )
         # 語音播報：簽離成功為最高優先權 (Priority=1)
         system.speaker.say(f"{staff_name}{CONFIG['say']['out']}", staff_name + "_out", priority=1, token=staff_id)
@@ -302,34 +382,13 @@ def check_in_out_qrcode(system, verification, staff_id, camera_num):
     schedule_conf = CONFIG.get("Schedule", {})
     is_scheduled_mode = False
     
-    if schedule_conf.get("enabled", False) and is_single_cam:
+    if schedule_conf.get("enabled", False):
         try:
-            now_time = datetime.datetime.now().time()
-            periods = schedule_conf.get("in_periods", [])
-            if not periods:
-                start_str = schedule_conf.get("in_start", "06:00")
-                end_str = schedule_conf.get("in_end", "17:00")
-                periods = [{"start": start_str, "end": end_str}]
-            
-            is_in_period = False
-            for period in periods:
-                s_str = period.get("start", "00:00")
-                e_str = period.get("end", "00:00")
-                s_str = s_str if s_str.count(':') == 2 else s_str + ':00'
-                e_str = e_str if e_str.count(':') == 2 else e_str + ':00'
-                start_time = datetime.datetime.strptime(s_str, "%H:%M:%S").time()
-                end_time = datetime.datetime.strptime(e_str, "%H:%M:%S").time()
-                if start_time <= end_time:
-                    if start_time <= now_time <= end_time: is_in_period = True; break
-                else:
-                    if start_time <= now_time or now_time <= end_time: is_in_period = True; break
-            
-            if is_in_period: direction = "enter"
+            if is_schedule_entry_active(schedule_conf): direction = "enter"
             else: direction = "exit"
             is_scheduled_mode = True
-        except: pass
-    elif schedule_conf.get("enabled", False):
-        LOGGER.debug(f"Schedule ignored in dual-camera QR mode for camera_num={camera_num}")
+        except Exception as e:
+            LOGGER.error(f"Schedule QR Logic Error: {e}")
     
     # 2. 自動切換 / 鏡頭判斷
     if not is_scheduled_mode:
@@ -411,11 +470,13 @@ def check_in_out_qrcode(system, verification, staff_id, camera_num):
                     system.speaker.say(f"{staff_name}{CONFIG['say']['out']}", f"qr_{staff_id}_out", priority=1)
             else:
                 LOGGER.error(f"[QRCode] 上傳失敗: {res.status_code} - {res.text}")
-                system.speaker.say("驗證失敗", "qr_fail", priority=1)
+                text, filename = prefixed_hint_voice("驗證失敗", "qr_fail", camera_num)
+                system.speaker.say(text, filename, priority=1)
                 
         except Exception as e:
             LOGGER.error(f"[QRCode] API 錯誤: {e}")
-            system.speaker.say("連線失敗", "qr_error", priority=1)
+            text, filename = prefixed_hint_voice("連線失敗", "qr_error", camera_num)
+            system.speaker.say(text, filename, priority=1)
 
     threading.Thread(target=api_task).start()
 
@@ -596,6 +657,21 @@ def _resolve_api_callback(callback_name):
     return callback
 
 
+def _execute_queued_api(item, func, system):
+    """Return the original status code; reminder handling cannot change access results."""
+    context = item.get("hazard_context")
+    if (context and CONFIG.get("hazard_notice_enabled", False) is True
+            and item["func_name"] in ("face_recognition_in", "face_recognition_out")):
+        action = 'in' if item["func_name"] == "face_recognition_in" else 'out'
+        result, status = post_checked_recognition(API, item["args"][0], action)
+        notices = getattr(system.state, "hazard_notices", None)
+        camera_num = context.get("camera_num")
+        if result in (201, 202) and notices and isinstance(camera_num, int) and 0 <= camera_num < len(notices):
+            notices[camera_num].resolve(context, status)
+        return result
+    return func(*tuple(item.get("args", [])))
+
+
 def _ensure_api_retry_worker(system):
     if system is None:
         return
@@ -624,7 +700,7 @@ def _ensure_api_retry_worker(system):
 
             try:
                 func = _resolve_api_func(item["func_name"])
-                result = func(*tuple(item.get("args", [])))
+                result = _execute_queued_api(item, func, system)
                 if result in [201, 202]:
                     _apply_api_success(
                         func, result,
@@ -674,7 +750,7 @@ def _ensure_api_retry_worker(system):
     system._api_retry_thread.start()
 
 
-def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None, action=None):
+def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None, action=None, hazard_context=None):
     if system is None:
         return
     _ensure_api_retry_worker(system)
@@ -691,6 +767,8 @@ def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None,
         "attempts": 0,
         "last_error": None,
     }
+    if hazard_context:
+        item["hazard_context"] = hazard_context
     with system._api_retry_lock:
         queue_items = _prune_expired_api_calls(_load_api_queue_locked())
         queue_items.append(item)
@@ -702,7 +780,7 @@ def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None,
         f"(staff_id={staff_id}, action={action}, queue_size={queue_size}, ttl=24h)")
 
 
-def async_api_call(func, args=(), callback=None, max_retries=20, retry_delay=0.5, system=None, staff_id=None, action=None):
+def async_api_call(func, args=(), callback=None, max_retries=20, retry_delay=0.5, system=None, staff_id=None, action=None, hazard_context=None):
     """
     將 API 呼叫寫入持久化 FIFO 佇列，並由背景 worker 依序送出。
     
@@ -722,6 +800,7 @@ def async_api_call(func, args=(), callback=None, max_retries=20, retry_delay=0.5
         system=system,
         staff_id=staff_id,
         action=action,
+        hazard_context=hazard_context,
     )
 
 def log_api_result(res):
@@ -852,1937 +931,6 @@ def _process_part_tensor(img_pil):
     face_tensor = torch.from_numpy(np.array(img_pil)).permute(2, 0, 1).float()
     processed_tensor = (face_tensor - 127.5) / 128.0
     return processed_tensor
-
-
-def _clip_roi(x1, y1, x2, y2, frame_w, frame_h):
-    x1 = max(0, min(frame_w, int(round(x1))))
-    y1 = max(0, min(frame_h, int(round(y1))))
-    x2 = max(0, min(frame_w, int(round(x2))))
-    y2 = max(0, min(frame_h, int(round(y2))))
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return x1, y1, x2, y2
-
-
-def _region_from_points(points, frame_w, frame_h, pad_x, pad_y):
-    if points is None or len(points) == 0:
-        return None
-    pts = np.asarray(points, dtype=np.float32)
-    x1 = float(np.min(pts[:, 0])) - pad_x
-    y1 = float(np.min(pts[:, 1])) - pad_y
-    x2 = float(np.max(pts[:, 0])) + pad_x
-    y2 = float(np.max(pts[:, 1])) + pad_y
-    return _clip_roi(x1, y1, x2, y2, frame_w, frame_h)
-
-
-def _image_region_stats(frame, rect):
-    if rect is None:
-        return {
-            "valid": False,
-            "mean_y": 0.0,
-            "std_y": 0.0,
-            "dark_ratio": 0.0,
-            "very_dark_ratio": 0.0,
-            "bright_ratio": 0.0,
-            "specular_ratio": 0.0,
-            "laplacian": 0.0,
-            "edge_density": 0.0,
-            "saturation_mean": 0.0,
-        }
-    x1, y1, x2, y2 = rect
-    roi = frame[y1:y2, x1:x2]
-    if roi.size == 0:
-        return _image_region_stats(frame, None)
-
-    ycrcb = cv2.cvtColor(roi, cv2.COLOR_BGR2YCrCb)
-    y = ycrcb[:, :, 0]
-    cr = ycrcb[:, :, 1]
-    cb = ycrcb[:, :, 2]
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    edges = cv2.Canny(gray, 40, 120)
-    skin_mask = (
-        (y > 45) &
-        (cr > 120) & (cr < 180) &
-        (cb > 70) & (cb < 150)
-    )
-
-    return {
-        "valid": True,
-        "mean_y": float(np.mean(y)),
-        "std_y": float(np.std(y)),
-        "dark_ratio": float(np.mean(y < 60)),
-        "very_dark_ratio": float(np.mean(y < 38)),
-        "bright_ratio": float(np.mean(y > 220)),
-        "specular_ratio": float(np.mean(y > 245)),
-        "laplacian": float(cv2.Laplacian(gray, cv2.CV_64F).var()),
-        "edge_density": float(np.mean(edges > 0)),
-        "saturation_mean": float(np.mean(hsv[:, :, 1])),
-        "skin_ratio": float(np.mean(skin_mask)),
-    }
-
-
-def _parse_gaze_status(gaze_status):
-    parsed = {
-        "passed": None,
-        "msg": "",
-        "pitch": 0.0,
-        "yaw": 0.0,
-        "roll": 0.0,
-        "ear": None,
-    }
-    if not gaze_status:
-        return parsed
-
-    try:
-        parsed["passed"] = bool(gaze_status[0])
-        parsed["msg"] = str(gaze_status[1]) if len(gaze_status) > 1 else ""
-        if len(gaze_status) >= 3 and gaze_status[2] is not None:
-            pitch, yaw, roll = gaze_status[2]
-            parsed["pitch"] = float(pitch)
-            parsed["yaw"] = float(yaw)
-            parsed["roll"] = float(roll)
-        if len(gaze_status) >= 4 and gaze_status[3] is not None:
-            parsed["ear"] = float(gaze_status[3])
-    except Exception:
-        pass
-    return parsed
-
-
-def analyze_eye_occlusion(frame, mesh_points=None, box=None, gaze_status=None):
-    """
-    Detect strong eye-area occlusion while allowing clear eyeglasses.
-    Dark sunglasses / opaque goggles count as occlusion by policy.
-    """
-    result = {
-        "enabled": True,
-        "has_mesh": False,
-        "eye_occluded": False,
-        "reason": "no_mesh",
-        "occluded_eye_side": "",
-        "clear_glasses_exempt": False,
-    }
-
-    try:
-        if frame is None or mesh_points is None:
-            return result
-
-        mesh = np.asarray(mesh_points, dtype=np.float32)
-        if mesh.ndim != 2 or mesh.shape[0] < 478 or mesh.shape[1] < 2:
-            result["reason"] = "insufficient_mesh"
-            return result
-
-        frame_h, frame_w = frame.shape[:2]
-        left_idx = [33, 133, 159, 145, 160, 158, 153, 144, 468, 469, 470, 471, 472]
-        right_idx = [263, 362, 386, 374, 387, 385, 380, 373, 473, 474, 475, 476, 477]
-        left_pts = mesh[left_idx]
-        right_pts = mesh[right_idx]
-
-        left_outer = mesh[33]
-        right_outer = mesh[263]
-        eye_dist = float(np.linalg.norm(left_outer - right_outer))
-        if eye_dist <= 0:
-            result["reason"] = "invalid_eye_distance"
-            return result
-
-        pad_x = max(8.0, eye_dist * 0.08)
-        pad_y = max(8.0, eye_dist * 0.12)
-        left_rect = _region_from_points(left_pts, frame_w, frame_h, pad_x, pad_y)
-        right_rect = _region_from_points(right_pts, frame_w, frame_h, pad_x, pad_y)
-        band_rect = _region_from_points(
-            np.vstack([left_pts, right_pts]), frame_w, frame_h,
-            max(12.0, eye_dist * 0.12), max(10.0, eye_dist * 0.16)
-        )
-
-        if box is None:
-            face_rect = _region_from_points(mesh[[10, 152, 234, 454]], frame_w, frame_h, eye_dist * 0.10, eye_dist * 0.10)
-        else:
-            x1, y1, x2, y2 = box
-            face_rect = _clip_roi(x1, y1, x2, y2, frame_w, frame_h)
-        face_box_w = float(face_rect[2] - face_rect[0]) if face_rect is not None else 0.0
-
-        def _subject_side_for_rect(rect):
-            if rect is None or face_rect is None:
-                return ""
-            eye_cx = (rect[0] + rect[2]) / 2.0
-            face_cx = (face_rect[0] + face_rect[2]) / 2.0
-            # Camera image left is the subject's right eye, and vice versa.
-            return "right" if eye_cx < face_cx else "left"
-
-        left_subject_side = _subject_side_for_rect(left_rect)
-        right_subject_side = _subject_side_for_rect(right_rect)
-
-        left_stats = _image_region_stats(frame, left_rect)
-        right_stats = _image_region_stats(frame, right_rect)
-        band_stats = _image_region_stats(frame, band_rect)
-        face_stats = _image_region_stats(frame, face_rect)
-
-        result.update({
-            "has_mesh": True,
-            "reason": "pass",
-            "left_eye": left_stats,
-            "right_eye": right_stats,
-            "eye_band": band_stats,
-            "face_region": face_stats,
-            "eye_distance_px": eye_dist,
-            "face_box_width_px": face_box_w,
-            "left_eye_subject_side": left_subject_side,
-            "right_eye_subject_side": right_subject_side,
-        })
-
-        if not (left_stats["valid"] and right_stats["valid"] and band_stats["valid"] and face_stats["valid"]):
-            result["reason"] = "invalid_roi"
-            return result
-
-        left_dark = left_stats["dark_ratio"] > 0.42 and left_stats["mean_y"] < 90
-        right_dark = right_stats["dark_ratio"] > 0.42 and right_stats["mean_y"] < 90
-        both_eyes_dark = left_dark and right_dark
-        gaze = _parse_gaze_status(gaze_status)
-        face_mean = face_stats["mean_y"]
-        eye_mean = band_stats["mean_y"]
-        eye_darker_than_face = face_mean >= 70 and eye_mean < max(78.0, face_mean * 0.72)
-
-        dark_cover_resolution_ok = face_box_w >= 520.0 and eye_dist > 320.0
-        sunglasses_resolution_ok = face_box_w >= 430.0 and eye_dist > 260.0
-        small_sunglasses_resolution_ok = face_box_w >= 360.0 and eye_dist > 220.0
-
-        opaque_eye_cover = (
-            dark_cover_resolution_ok and
-            both_eyes_dark and
-            eye_darker_than_face and
-            band_stats["dark_ratio"] > 0.45 and
-            (band_stats["edge_density"] < 0.015 or band_stats["dark_ratio"] > 0.65) # [2026-06-09 Fix] Avoid dark real eyes misfire
-        )
-        very_dark_eye_cover = (
-            dark_cover_resolution_ok and
-            both_eyes_dark and
-            face_mean >= 60 and
-            band_stats["very_dark_ratio"] > 0.28 and
-            eye_mean < 75
-        )
-        dark_lens_texture = (
-            band_stats["edge_density"] > 0.018 or
-            band_stats["very_dark_ratio"] > 0.18 or
-            min(left_stats["very_dark_ratio"], right_stats["very_dark_ratio"]) > 0.12
-        )
-        dark_sunglasses_or_goggles = (
-            sunglasses_resolution_ok and
-            both_eyes_dark and
-            face_mean >= 75 and
-            eye_darker_than_face and
-            band_stats["dark_ratio"] > 0.52 and
-            band_stats["skin_ratio"] < max(0.78, face_stats["skin_ratio"] - 0.08) and
-            dark_lens_texture
-        )
-
-        visible_clear_glasses = (
-            not both_eyes_dark and
-            band_stats["specular_ratio"] > 0.003 and
-            band_stats["edge_density"] > 0.020 and
-            band_stats["dark_ratio"] < 0.40
-        )
-        result["clear_glasses_exempt"] = bool(visible_clear_glasses)
-        small_dark_sunglasses_or_goggles = (
-            not visible_clear_glasses and
-            small_sunglasses_resolution_ok and
-            both_eyes_dark and
-            face_mean >= 55 and
-            band_stats["dark_ratio"] > 0.58 and
-            band_stats["very_dark_ratio"] > 0.42 and
-            band_stats["skin_ratio"] < max(0.55, face_stats["skin_ratio"] - 0.18) and
-            min(left_stats["dark_ratio"], right_stats["dark_ratio"]) > 0.58 and # [2026-06-10 Fix] Revert to 0.58 to spare clear glasses with glare
-            min(left_stats["very_dark_ratio"], right_stats["very_dark_ratio"]) > 0.32 and
-            band_stats["edge_density"] > 0.012
-        )
-        result["small_dark_sunglasses_or_goggles"] = bool(
-            small_dark_sunglasses_or_goggles)
-
-        skin_colored_eye_cover = (
-            gaze["ear"] is not None and gaze["ear"] < 0.20 and
-            face_box_w >= 430.0 and
-            eye_dist > 150 and
-            band_stats["skin_ratio"] > 0.94 and
-            band_stats["skin_ratio"] - face_stats["skin_ratio"] > 0.10 and
-            left_stats["skin_ratio"] > 0.88 and
-            right_stats["skin_ratio"] > 0.88 and
-            eye_mean > face_mean + 4.0 and
-            band_stats["dark_ratio"] < 0.12 and
-            band_stats["std_y"] < 25.0 and
-            band_stats["edge_density"] < 0.016 and
-            band_stats["specular_ratio"] < 0.003
-        )
-        skin_colored_side_eye_cover = (
-            gaze["passed"] is False and
-            ("未正視" in gaze["msg"] or abs(gaze["yaw"]) > 25.0) and
-            face_box_w >= 430.0 and
-            eye_dist > 150 and
-            band_stats["skin_ratio"] > 0.94 and
-            left_stats["skin_ratio"] > 0.88 and
-            right_stats["skin_ratio"] > 0.88 and
-            band_stats["dark_ratio"] < 0.12 and
-            band_stats["std_y"] < 16.0 and
-            band_stats["edge_density"] < 0.006 and
-            left_stats["edge_density"] < 0.006 and
-            right_stats["edge_density"] < 0.006 and
-            band_stats["specular_ratio"] < 0.003
-        )
-        left_skin_shaded = (
-            left_stats["skin_ratio"] > 0.65 and # [2026-06-09 Fix v5] Real uncovered eye might have lower skin ratio
-            left_stats["dark_ratio"] > 0.35 and # [2026-06-10 Fix] Relax from 0.20 to avoid catching normal eye shadows
-            left_stats["very_dark_ratio"] > 0.06 and
-            left_stats["mean_y"] < face_mean - 5.0
-        )
-        right_skin_shaded = (
-            right_stats["skin_ratio"] > 0.65 and # [2026-06-09 Fix v5]
-            right_stats["dark_ratio"] > 0.35 and # [2026-06-10 Fix]
-            right_stats["very_dark_ratio"] > 0.06 and
-            right_stats["mean_y"] < face_mean - 5.0
-        )
-        skin_colored_single_eye_cover = (
-            face_box_w >= 430.0 and
-            eye_dist > 150 and
-            band_stats["skin_ratio"] > 0.85 and # [2026-06-09 Fix v5] Reduce from 0.88
-            band_stats["skin_ratio"] - face_stats["skin_ratio"] > 0.08 and # [2026-06-10 Fix] Relax from 0.03 to 0.08
-            band_stats["dark_ratio"] < 0.25 and # [2026-06-10 Fix] Relax from 0.22
-            band_stats["specular_ratio"] < 0.003 and
-            (
-                abs(left_stats["mean_y"] - right_stats["mean_y"]) > 16.0 or
-                abs(left_stats["dark_ratio"] - right_stats["dark_ratio"]) > 0.20
-            ) and
-            (left_skin_shaded ^ right_skin_shaded)
-        )
-        skin_colored_double_eye_cover = (
-            face_box_w >= 430.0 and
-            eye_dist > 150 and
-            band_stats["skin_ratio"] > 0.975 and
-            band_stats["skin_ratio"] - face_stats["skin_ratio"] > 0.16 and
-            eye_mean > face_mean + 16.0 and
-            band_stats["dark_ratio"] < 0.04 and
-            band_stats["edge_density"] < 0.015 and
-            band_stats["specular_ratio"] < 0.003
-        )
-        horizontal_skin_palm_double_eye_cover = (
-            not visible_clear_glasses and
-            face_box_w >= 430.0 and
-            eye_dist > 240.0 and
-            face_stats["skin_ratio"] > 0.70 and
-            band_stats["skin_ratio"] > 0.95 and
-            band_stats["skin_ratio"] - face_stats["skin_ratio"] > 0.12 and  # [2026-06-09 Fix] 0.08→0.12：正常膚色眼區不需如此寬鬆的diff門檻
-            left_stats["skin_ratio"] > 0.90 and
-            right_stats["skin_ratio"] > 0.90 and
-            eye_mean > face_mean + 8.0 and
-            band_stats["dark_ratio"] < 0.16 and
-            band_stats["very_dark_ratio"] < 0.03 and
-            band_stats["edge_density"] < 0.022 and
-            band_stats["laplacian"] < 12.0 and  # [2026-06-09 Fix] 18→12：收緊清晰度，避免自然膚色誤判
-            min(left_stats["laplacian"], right_stats["laplacian"]) < 14.0 and
-            band_stats["specular_ratio"] < 0.003
-        )
-
-        def _single_eye_skin_cover(eye_stats, other_stats):
-            return (
-                face_box_w >= 430.0 and
-                eye_dist > 260.0 and
-                face_stats["skin_ratio"] > 0.70 and
-                (
-                    other_stats["edge_density"] > 0.002 or
-                    other_stats["laplacian"] > 8.0
-                ) and
-                other_stats["skin_ratio"] > 0.88 and
-                other_stats["dark_ratio"] < 0.12 and
-                eye_stats["skin_ratio"] > 0.74 and
-                eye_stats["skin_ratio"] < other_stats["skin_ratio"] - 0.08 and
-                eye_stats["mean_y"] < other_stats["mean_y"] - 18.0 and
-                eye_stats["dark_ratio"] > max(0.26, other_stats["dark_ratio"] + 0.18) and
-                eye_stats["very_dark_ratio"] > other_stats["very_dark_ratio"] + 0.05 and
-                eye_stats["saturation_mean"] > other_stats["saturation_mean"] + 8.0 and
-                eye_stats["saturation_mean"] > face_stats["saturation_mean"] + 8.0 and
-                eye_stats["specular_ratio"] < 0.003
-            )
-
-        left_single_eye_skin_cover = _single_eye_skin_cover(left_stats, right_stats)
-        right_single_eye_skin_cover = _single_eye_skin_cover(right_stats, left_stats)
-
-        def _side_angle_single_eye_skin_cover(eye_stats, other_stats):
-            return False
-
-        left_side_angle_eye_skin_cover = (
-            not left_single_eye_skin_cover and
-            _side_angle_single_eye_skin_cover(left_stats, right_stats)
-        )
-        right_side_angle_eye_skin_cover = (
-            not right_single_eye_skin_cover and
-            _side_angle_single_eye_skin_cover(right_stats, left_stats)
-        )
-
-        def _bright_single_eye_skin_cover(eye_stats, other_stats):
-            return (
-                face_box_w >= 430.0 and
-                eye_dist > 240.0 and
-                face_stats["skin_ratio"] > 0.75 and
-                band_stats["skin_ratio"] > 0.93 and
-                band_stats["dark_ratio"] < 0.12 and
-                band_stats["specular_ratio"] < 0.003 and
-                eye_stats["skin_ratio"] > 0.95 and
-                other_stats["skin_ratio"] > 0.82 and
-                eye_stats["skin_ratio"] > other_stats["skin_ratio"] + 0.07 and
-                eye_stats["mean_y"] > face_mean + 10.0 and
-                eye_stats["mean_y"] > other_stats["mean_y"] + 22.0 and
-                eye_stats["dark_ratio"] < 0.08 and
-                other_stats["dark_ratio"] > 0.14 and
-                eye_stats["saturation_mean"] < other_stats["saturation_mean"] - 10.0 and
-                eye_stats["edge_density"] < 0.026 and
-                eye_stats["specular_ratio"] < 0.003
-            )
-
-        left_bright_single_eye_skin_cover = _bright_single_eye_skin_cover(
-            left_stats, right_stats)
-        right_bright_single_eye_skin_cover = _bright_single_eye_skin_cover(
-            right_stats, left_stats)
-        independent_double_eye_cover = (
-            face_box_w >= 430.0 and
-            eye_dist > 260.0 and
-            face_stats["skin_ratio"] > 0.75 and
-            face_stats["specular_ratio"] < 0.003 and
-            face_stats["edge_density"] < 0.025 and
-            left_stats["skin_ratio"] > 0.82 and
-            right_stats["skin_ratio"] > 0.82 and
-            left_stats["dark_ratio"] > 0.24 and
-            right_stats["dark_ratio"] > 0.24 and
-            band_stats["dark_ratio"] > 0.16 and
-            band_stats["skin_ratio"] > face_stats["skin_ratio"] + 0.11 and
-            band_stats["saturation_mean"] > face_stats["saturation_mean"] + 8.0 and
-            abs(left_stats["mean_y"] - right_stats["mean_y"]) < 18.0 and
-            band_stats["edge_density"] < 0.020 and
-            band_stats["specular_ratio"] < 0.003
-        )
-        non_skin_double_eye_cover = (
-            not visible_clear_glasses and
-            face_box_w >= 400.0 and
-            eye_dist > 250.0 and
-            face_stats["skin_ratio"] > 0.45 and
-            band_stats["skin_ratio"] < face_stats["skin_ratio"] - 0.17 and
-            band_stats["skin_ratio"] < 0.52 and
-            left_stats["skin_ratio"] < 0.72 and
-            right_stats["skin_ratio"] < 0.72 and
-            band_stats["edge_density"] > max(0.045, face_stats["edge_density"] * 1.25) and
-            band_stats["laplacian"] > max(28.0, face_stats["laplacian"] * 1.00) and
-            band_stats["specular_ratio"] < 0.003
-        )
-
-        shadowed_but_skin_visible = (
-            band_stats["skin_ratio"] > 0.50 and
-            face_stats["skin_ratio"] > 0.45 and
-            band_stats["very_dark_ratio"] < 0.35 and
-            band_stats["edge_density"] < 0.030 and
-            band_stats["specular_ratio"] < 0.003
-        )
-
-        if (
-            skin_colored_eye_cover or
-            skin_colored_side_eye_cover or
-            skin_colored_single_eye_cover or
-            skin_colored_double_eye_cover or
-            left_single_eye_skin_cover or
-            right_single_eye_skin_cover or
-            left_side_angle_eye_skin_cover or
-            right_side_angle_eye_skin_cover or
-            left_bright_single_eye_skin_cover or
-            right_bright_single_eye_skin_cover or
-            horizontal_skin_palm_double_eye_cover or
-            independent_double_eye_cover or
-            non_skin_double_eye_cover
-        ):
-            result["eye_occluded"] = True
-            if left_single_eye_skin_cover:
-                result["reason"] = "left_eye_skin_cover"
-                result["occluded_eye_side"] = "left"
-            elif right_single_eye_skin_cover:
-                result["reason"] = "right_eye_skin_cover"
-                result["occluded_eye_side"] = "right"
-            elif left_side_angle_eye_skin_cover:
-                result["reason"] = "left_eye_side_angle_skin_cover"
-                result["occluded_eye_side"] = "left"
-            elif right_side_angle_eye_skin_cover:
-                result["reason"] = "right_eye_side_angle_skin_cover"
-                result["occluded_eye_side"] = "right"
-            elif left_bright_single_eye_skin_cover:
-                result["reason"] = "left_eye_bright_skin_cover"
-                result["occluded_eye_side"] = left_subject_side or "left"
-            elif right_bright_single_eye_skin_cover:
-                result["reason"] = "right_eye_bright_skin_cover"
-                result["occluded_eye_side"] = right_subject_side or "right"
-            elif horizontal_skin_palm_double_eye_cover:
-                result["reason"] = "horizontal_skin_palm_double_eye_cover"
-                result["occluded_eye_side"] = "both"
-            elif independent_double_eye_cover:
-                result["reason"] = "both_eye_skin_cover"
-                result["occluded_eye_side"] = "both"
-            elif non_skin_double_eye_cover:
-                result["reason"] = "non_skin_double_eye_cover"
-                result["occluded_eye_side"] = "both"
-            elif skin_colored_side_eye_cover:
-                result["reason"] = "skin_colored_side_eye_cover"
-            elif skin_colored_single_eye_cover:
-                result["reason"] = "skin_colored_single_eye_cover"
-                result["occluded_eye_side"] = (
-                    (left_subject_side if left_skin_shaded else right_subject_side) or
-                    ("left" if left_skin_shaded else "right")
-                )
-            elif skin_colored_double_eye_cover:
-                result["reason"] = "skin_colored_double_eye_cover"
-                result["occluded_eye_side"] = "both"
-            else:
-                result["reason"] = "skin_colored_eye_cover"
-                result["occluded_eye_side"] = "both"
-            return result
-
-        if (
-            opaque_eye_cover or
-            very_dark_eye_cover or
-            dark_sunglasses_or_goggles or
-            small_dark_sunglasses_or_goggles
-        ):
-            result["eye_occluded"] = True
-            if dark_sunglasses_or_goggles or small_dark_sunglasses_or_goggles:
-                result["reason"] = "dark_sunglasses_or_opaque_goggles"
-            elif very_dark_eye_cover:
-                result["reason"] = "very_dark_eye_cover"
-            else:
-                result["reason"] = "opaque_eye_cover"
-            result["occluded_eye_side"] = "both"
-
-        if result["eye_occluded"]:
-            return result
-
-        if shadowed_but_skin_visible:
-            result["reason"] = "shadowed_skin_visible"
-            return result
-
-        return result
-    except Exception as e:
-        LOGGER.error(f"Eye occlusion analysis failed: {e}")
-        result["reason"] = "error"
-        return result
-
-
-def analyze_face_occlusion(frame, mesh_points=None, points=None, box=None, gaze_status=None, hand_boxes=None):
-    """
-    Detect meaningful facial-feature occlusion. Clear eyeglasses pass; opaque eye
-    covers and lower-face cloth/masks reject.
-    """
-    if hand_boxes and box is not None:
-        hx1, hy1, hx2, hy2 = box
-        face_area = max(1, (hx2 - hx1) * (hy2 - hy1))
-        
-        for hand in hand_boxes:
-            hx, hy, hxw, hyh = hand
-            # Calculate intersection
-            ix1 = max(hx1, hx)
-            iy1 = max(hy1, hy)
-            ix2 = min(hx2, hxw)
-            iy2 = min(hy2, hyh)
-            
-            if ix1 < ix2 and iy1 < iy2:
-                intersection = (ix2 - ix1) * (iy2 - iy1)
-                iof = intersection / face_area
-                if iof > 0.10:
-                    return {
-                        "enabled": True,
-                        "eye_occlusion": {},
-                        "lower_face_occluded": True,
-                        "face_occluded": True,
-                        "reason": "hand_block",
-                    }
-                    
-    eye_metrics = analyze_eye_occlusion(
-        frame, mesh_points=mesh_points, box=box, gaze_status=gaze_status)
-    result = {
-        "enabled": True,
-        "eye_occlusion": eye_metrics,
-        "lower_face_occluded": False,
-        "face_occluded": bool(eye_metrics.get("eye_occluded", False)),
-        "reason": eye_metrics.get("reason", "pass") if eye_metrics.get("eye_occluded", False) else "pass",
-    }
-    if result["face_occluded"]:
-        return result
-
-    try:
-        if frame is None:
-            result["reason"] = "no_frame"
-            return result
-
-        frame_h, frame_w = frame.shape[:2]
-        mesh = None
-        if mesh_points is not None:
-            mesh = np.asarray(mesh_points, dtype=np.float32)
-            if mesh.ndim != 2 or mesh.shape[0] < 478 or mesh.shape[1] < 2:
-                mesh = None
-
-        if box is None:
-            if mesh is not None:
-                face_rect = _region_from_points(mesh[[10, 152, 234, 454]], frame_w, frame_h, 8, 8)
-            else:
-                face_rect = None
-        else:
-            x1, y1, x2, y2 = box
-            face_rect = _clip_roi(x1, y1, x2, y2, frame_w, frame_h)
-
-        if mesh is not None:
-            mouth_idx = [0, 13, 14, 17, 61, 78, 81, 82, 87, 88, 95, 146, 178, 191, 267, 291, 308, 310, 312, 317, 318, 324, 375, 402, 415]
-            lower_idx = [1, 2, 4, 5, 17, 61, 78, 95, 98, 152, 164, 200, 291, 308, 324, 327, 364, 379, 397]
-            nose_idx = [1, 2, 4, 5, 94, 98, 168, 195, 197, 327]
-            eye_dist = float(np.linalg.norm(mesh[33] - mesh[263]))
-            pad_x = max(10.0, eye_dist * 0.12)
-            pad_y = max(10.0, eye_dist * 0.12)
-            mouth_rect = _region_from_points(mesh[mouth_idx], frame_w, frame_h, pad_x, pad_y)
-            lower_rect = _region_from_points(mesh[lower_idx], frame_w, frame_h, pad_x, max(14.0, eye_dist * 0.18))
-            nose_rect = _region_from_points(mesh[nose_idx], frame_w, frame_h, max(8.0, eye_dist * 0.08), max(8.0, eye_dist * 0.08))
-            eye_y = float((mesh[33][1] + mesh[263][1]) / 2.0)
-            nose_y = float(mesh[1][1])
-            mouth_y = float((mesh[61][1] + mesh[291][1]) / 2.0)
-        elif points is not None and len(points) >= 5:
-            pts = np.asarray(points, dtype=np.float32)
-            eye_dist = float(np.linalg.norm(pts[0] - pts[1]))
-            nose = pts[2]
-            mouth_pts = pts[[3, 4]]
-            mouth_rect = _region_from_points(mouth_pts, frame_w, frame_h, max(12.0, eye_dist * 0.18), max(12.0, eye_dist * 0.18))
-            lower_rect = _region_from_points(np.vstack([nose, mouth_pts]), frame_w, frame_h, max(14.0, eye_dist * 0.22), max(16.0, eye_dist * 0.30))
-            nose_rect = _region_from_points(np.asarray([nose]), frame_w, frame_h, max(10.0, eye_dist * 0.10), max(10.0, eye_dist * 0.10))
-            eye_y = float((pts[0][1] + pts[1][1]) / 2.0)
-            nose_y = float(nose[1])
-            mouth_y = float(np.mean(mouth_pts[:, 1]))
-        else:
-            result["reason"] = "no_landmarks"
-            return result
-
-        lower_box_rect = None
-        if face_rect is not None:
-            fx1, fy1, fx2, fy2 = face_rect
-            lower_start = min(fy2 - 1, max(fy1, int(round(mouth_y - max(6.0, eye_dist * 0.12)))))
-            if mouth_y <= nose_y:
-                lower_start = min(fy2 - 1, max(fy1, int(round(fy1 + (fy2 - fy1) * 0.58))))
-            lower_box_rect = _clip_roi(fx1, lower_start, fx2, fy2, frame_w, frame_h)
-
-        face_stats = _image_region_stats(frame, face_rect)
-        mouth_stats = _image_region_stats(frame, mouth_rect)
-        lower_stats = _image_region_stats(frame, lower_rect)
-        lower_box_stats = _image_region_stats(frame, lower_box_rect)
-        nose_stats = _image_region_stats(frame, nose_rect)
-        eye_nose_dist = nose_y - eye_y
-        local_v_ratio = ((mouth_y - nose_y) / eye_nose_dist) if eye_nose_dist > 0 else 0.0
-        result.update({
-            "face_region": face_stats,
-            "mouth_region": mouth_stats,
-            "lower_face_region": lower_stats,
-            "lower_box_region": lower_box_stats,
-            "nose_region": nose_stats,
-            "local_v_ratio": float(local_v_ratio),
-        })
-
-        if not (face_stats["valid"] and mouth_stats["valid"] and lower_stats["valid"]):
-            result["reason"] = "invalid_roi"
-            return result
-
-        face_mean = face_stats["mean_y"]
-        face_box_w = float(face_rect[2] - face_rect[0]) if face_rect is not None else 0.0
-        lower_mean = lower_stats["mean_y"]
-        mouth_mean = mouth_stats["mean_y"]
-        lower_box_mean = lower_box_stats["mean_y"]
-        face_skin = face_stats["skin_ratio"]
-        lower_skin = lower_stats["skin_ratio"]
-        lower_box_skin = lower_box_stats["skin_ratio"]
-        mouth_skin = mouth_stats["skin_ratio"]
-        nose_skin = nose_stats["skin_ratio"] if nose_stats.get("valid", False) else 0.0
-        gaze = _parse_gaze_status(gaze_status)
-        gaze_msg = gaze["msg"]
-        pose_occlusion_context = (
-            "低頭" in gaze_msg or
-            "未正視" in gaze_msg or
-            abs(gaze["pitch"]) > 15.0 or
-            abs(gaze["roll"]) > 20.0 or
-            abs(gaze["yaw"]) > 15.0 or
-            local_v_ratio < 0.42 or  # [2026-06-09 Fix] 0.55→0.42：0.42~0.55為正常微低頭，膚色完整不應觸發occlusion
-            local_v_ratio > 1.50 or
-            (gaze["ear"] is not None and gaze["ear"] < 0.11)
-        )
-        pose_unstable = (
-            gaze["passed"] is False and (
-                "低頭" in gaze_msg or
-                "未正視" in gaze_msg or
-                abs(gaze["pitch"]) > 15.0 or
-                abs(gaze["roll"]) > 20.0 or
-                abs(gaze["yaw"]) > 15.0
-            )
-        )
-        generic_lower_resolution_ok = face_box_w >= 430.0 and eye_dist > 260.0
-        severe_face_underexposed = (
-            face_mean < 45.0 and
-            face_stats["dark_ratio"] > 0.90 and
-            face_stats["skin_ratio"] < 0.12
-        )
-        near_lens_foreground_occlusion = False
-        near_lens_foreground_ratio = 0.0
-        near_lens_foreground_component_ratio = 0.0
-        if face_rect is not None and face_box_w >= 430.0:
-            fx1, fy1, fx2, fy2 = face_rect
-            fw = max(1, fx2 - fx1)
-            fh = max(1, fy2 - fy1)
-            side_rect = _clip_roi(
-                fx1 - fw * 0.65, fy1 - fh * 0.10,
-                fx1 + fw * 0.20, fy2 + fh * 0.05,
-                frame_w, frame_h)
-            if side_rect is not None:
-                sx1, sy1, sx2, sy2 = side_rect
-                side_roi = frame[sy1:sy2, sx1:sx2]
-                if side_roi.size > 0:
-                    side_ycrcb = cv2.cvtColor(side_roi, cv2.COLOR_BGR2YCrCb)
-                    side_y = side_ycrcb[:, :, 0]
-                    side_cr = side_ycrcb[:, :, 1]
-                    side_cb = side_ycrcb[:, :, 2]
-                    side_hsv = cv2.cvtColor(side_roi, cv2.COLOR_BGR2HSV)
-                    side_sat = side_hsv[:, :, 1]
-                    foreground_mask = (
-                        (side_y > 35) & (side_y < 190) &
-                        (side_cr > 135) & (side_cb < 135) &
-                        (side_sat > 45)
-                    )
-                    near_lens_foreground_ratio = float(
-                        np.mean(foreground_mask))
-                    labels_count, _, component_stats, _ = cv2.connectedComponentsWithStats(
-                        foreground_mask.astype(np.uint8), 8)
-                    max_component_area = 0
-                    for label_idx in range(1, labels_count):
-                        max_component_area = max(
-                            max_component_area,
-                            int(component_stats[label_idx, cv2.CC_STAT_AREA]))
-                    face_area = float(max(1, fw * fh))
-                    near_lens_foreground_component_ratio = float(
-                        max_component_area / face_area)
-                    near_lens_foreground_occlusion = (
-                        near_lens_foreground_component_ratio > 0.80 and
-                        near_lens_foreground_ratio > 0.80 and
-                        face_stats["skin_ratio"] > 0.60
-                    )
-        result["near_lens_foreground_occlusion"] = bool(
-            near_lens_foreground_occlusion)
-        result["near_lens_foreground_ratio"] = float(
-            near_lens_foreground_ratio)
-        result["near_lens_foreground_component_ratio"] = float(
-            near_lens_foreground_component_ratio)
-        near_face_foreground_occlusion = False
-        near_face_skin_component_ratio = 0.0
-        near_face_dark_component_ratio = 0.0
-        near_face_foreground_distance_ratio = 999.0
-        if face_rect is not None and face_box_w >= 330.0:
-            fx1, fy1, fx2, fy2 = face_rect
-            fw = max(1, fx2 - fx1)
-            fh = max(1, fy2 - fy1)
-            near_rect = _clip_roi(
-                fx1 - fw * 0.80, fy1 - fh * 0.15,
-                fx2 + fw * 0.80, fy2 + fh * 0.35,
-                frame_w, frame_h)
-            if near_rect is not None:
-                nx1, ny1, nx2, ny2 = near_rect
-                near_roi = frame[ny1:ny2, nx1:nx2]
-                if near_roi.size > 0:
-                    near_ycrcb = cv2.cvtColor(near_roi, cv2.COLOR_BGR2YCrCb)
-                    near_y = near_ycrcb[:, :, 0]
-                    near_cr = near_ycrcb[:, :, 1]
-                    near_cb = near_ycrcb[:, :, 2]
-                    near_hsv = cv2.cvtColor(near_roi, cv2.COLOR_BGR2HSV)
-                    near_sat = near_hsv[:, :, 1]
-                    outside_mask = np.ones(near_y.shape, dtype=np.uint8)
-                    lx1 = max(0, fx1 - nx1)
-                    lx2 = min(nx2 - nx1, fx2 - nx1)
-                    ly1 = max(0, fy1 - ny1)
-                    ly2 = min(ny2 - ny1, fy2 - ny1)
-                    if lx2 > lx1 and ly2 > ly1:
-                        outside_mask[ly1:ly2, lx1:lx2] = 0
-
-                    def _largest_near_component(mask_bool):
-                        labels_count, _, component_stats, _ = cv2.connectedComponentsWithStats(
-                            mask_bool.astype(np.uint8), 8)
-                        best = {
-                            "area": 0,
-                            "distance": float(max(frame_w, frame_h)),
-                            "side_adjacent": False,
-                            "vertical_overlap_ratio": 0.0,
-                            "width_ratio": 0.0,
-                            "height_ratio": 0.0,
-                        }
-                        for label_idx in range(1, labels_count):
-                            area = int(component_stats[label_idx, cv2.CC_STAT_AREA])
-                            cx = int(component_stats[label_idx, cv2.CC_STAT_LEFT])
-                            cy = int(component_stats[label_idx, cv2.CC_STAT_TOP])
-                            cw = int(component_stats[label_idx, cv2.CC_STAT_WIDTH])
-                            ch = int(component_stats[label_idx, cv2.CC_STAT_HEIGHT])
-                            ox1, oy1 = nx1 + cx, ny1 + cy
-                            ox2, oy2 = ox1 + cw, oy1 + ch
-                            dx = max(fx1 - ox2, ox1 - fx2, 0)
-                            dy = max(fy1 - oy2, oy1 - fy2, 0)
-                            dist = float((dx * dx + dy * dy) ** 0.5)
-                            vertical_overlap = max(
-                                0, min(oy2, fy2) - max(oy1, fy1))
-                            vertical_overlap_ratio = float(
-                                vertical_overlap / max(1, fh))
-                            right_side = ox1 >= fx2 - fw * 0.08
-                            left_side = ox2 <= fx1 + fw * 0.08
-                            horizontal_gap = min(
-                                abs(ox1 - fx2), abs(fx1 - ox2))
-                            side_adjacent = (
-                                (right_side or left_side) and
-                                horizontal_gap <= fw * 0.08 and
-                                vertical_overlap_ratio >= 0.30
-                            )
-                            if area > best["area"]:
-                                best = {
-                                    "area": area,
-                                    "distance": dist,
-                                    "side_adjacent": bool(side_adjacent),
-                                    "vertical_overlap_ratio": vertical_overlap_ratio,
-                                    "width_ratio": float(cw / max(1, fw)),
-                                    "height_ratio": float(ch / max(1, fh)),
-                                }
-                        return best
-
-                    valid_near = outside_mask.astype(bool)
-                    skin_like = (
-                        valid_near &
-                        (near_y > 35) & (near_y < 230) &
-                        (near_cr > 135) & (near_cb < 150) &
-                        (near_sat > 35)
-                    )
-                    dark_object = (
-                        valid_near &
-                        (near_y < 105) &
-                        (near_sat < 155)
-                    )
-                    skin_component = _largest_near_component(skin_like)
-                    dark_component = _largest_near_component(dark_object)
-                    skin_area = skin_component["area"]
-                    dark_area = dark_component["area"]
-                    face_area = float(max(1, fw * fh))
-                    near_face_skin_component_ratio = float(skin_area / face_area)
-                    near_face_dark_component_ratio = float(dark_area / face_area)
-                    near_face_foreground_distance_ratio = float(
-                        min(skin_component["distance"], dark_component["distance"]) /
-                        max(1, fw))
-                    side_dark_object = (
-                        dark_component["side_adjacent"] and
-                        near_face_dark_component_ratio > 0.28 and
-                        dark_component["vertical_overlap_ratio"] > 0.36 and
-                        dark_component["height_ratio"] > 0.35 and
-                        face_box_w < 430.0 and
-                        face_stats["edge_density"] > 0.050 and
-                        face_stats["skin_ratio"] > 0.93 and
-                        local_v_ratio < 0.70
-                    )
-                    side_hand_foreground = (
-                        skin_component["side_adjacent"] and
-                        near_face_skin_component_ratio > 1.35 and
-                        skin_component["vertical_overlap_ratio"] > 0.45 and
-                        skin_component["height_ratio"] > 0.75
-                    )
-                    side_palm_eye_face_foreground = (
-                        (skin_component["side_adjacent"] or
-                         near_face_foreground_distance_ratio <= 0.02) and
-                        face_box_w >= 430.0 and
-                        abs(gaze["pitch"]) <= 13.0 and
-                        abs(gaze["yaw"]) <= 12.0 and
-                        abs(gaze["roll"]) <= 10.0 and
-                        0.30 <= near_face_skin_component_ratio <= 0.45 and
-                        skin_component["vertical_overlap_ratio"] > 0.88 and
-                        skin_component["height_ratio"] > 0.78 and
-                        face_stats["skin_ratio"] > 0.72 and
-                        local_v_ratio > 0.65 and
-                        eye_metrics.get("eye_band", {}).get("skin_ratio", 1.0) < 0.90 and
-                        mouth_skin < 0.90 and
-                        mouth_stats["dark_ratio"] > 0.18
-                    )
-                    center_hand_foreground = (
-                        near_face_skin_component_ratio > 1.35 and
-                        skin_component["vertical_overlap_ratio"] > 0.85 and
-                        skin_component["height_ratio"] > 1.20 and
-                        face_box_w < 430.0 and
-                        face_stats["std_y"] > 35.0 and
-                        lower_stats["std_y"] > 32.0 and
-                        lower_stats["edge_density"] < 0.012
-                    )
-                    near_face_foreground_occlusion = (
-                        side_dark_object or
-                        side_hand_foreground or
-                        side_palm_eye_face_foreground or
-                        center_hand_foreground
-                    )
-                    result["near_face_side_dark_object"] = bool(side_dark_object)
-                    result["near_face_side_hand_foreground"] = bool(
-                        side_hand_foreground)
-                    result["near_face_side_palm_eye_face_foreground"] = bool(
-                        side_palm_eye_face_foreground)
-                    result["near_face_center_hand_foreground"] = bool(
-                        center_hand_foreground)
-                    result["near_face_skin_side_adjacent"] = bool(
-                        skin_component["side_adjacent"])
-                    result["near_face_dark_side_adjacent"] = bool(
-                        dark_component["side_adjacent"])
-                    result["near_face_skin_vertical_overlap_ratio"] = float(
-                        skin_component["vertical_overlap_ratio"])
-                    result["near_face_dark_vertical_overlap_ratio"] = float(
-                        dark_component["vertical_overlap_ratio"])
-                    result["near_face_skin_height_ratio"] = float(
-                        skin_component["height_ratio"])
-                    result["near_face_dark_height_ratio"] = float(
-                        dark_component["height_ratio"])
-        result["near_face_foreground_occlusion"] = bool(
-            near_face_foreground_occlusion)
-        result["near_face_skin_component_ratio"] = float(
-            near_face_skin_component_ratio)
-        result["near_face_dark_component_ratio"] = float(
-            near_face_dark_component_ratio)
-        result["near_face_foreground_distance_ratio"] = float(
-            near_face_foreground_distance_ratio)
-
-        lower_much_darker = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            face_mean >= 70 and
-            lower_mean < max(86.0, face_mean * 0.74) and
-            lower_stats["dark_ratio"] > 0.36
-        )
-        mouth_much_darker = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            face_mean >= 70 and
-            mouth_mean < max(82.0, face_mean * 0.72) and
-            mouth_stats["dark_ratio"] > 0.42
-        )
-        skin_missing_lower_face = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            face_skin > 0.20 and
-            lower_skin < max(0.18, face_skin * 0.45) and
-            mouth_skin < max(0.16, face_skin * 0.42)
-        )
-        nose_mouth_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            nose_stats.get("valid", False) and
-            nose_stats["skin_ratio"] < max(0.16, face_skin * 0.40) and
-            mouth_skin < max(0.16, face_skin * 0.40)
-        )
-        cloth_texture = (
-            lower_stats["edge_density"] > 0.012 or
-            lower_stats["std_y"] > 18.0 or
-            lower_box_stats["edge_density"] > 0.010 or
-            lower_box_stats["std_y"] > 18.0
-        )
-        mouth_nose_clearly_visible = (
-            nose_stats.get("valid", False) and
-            mouth_skin > 0.85 and
-            nose_skin > 0.85 and
-            mouth_mean > face_mean + 4.0 and
-            nose_stats["mean_y"] > face_mean + 6.0 and
-            mouth_stats["dark_ratio"] < 0.16 and
-            nose_stats["dark_ratio"] < 0.12
-        )
-        lower_face_skin_visible = (
-            nose_stats.get("valid", False) and
-            mouth_skin > 0.82 and
-            nose_skin > 0.82 and
-            lower_skin > 0.82 and
-            lower_box_skin > 0.82
-        )
-        nose_clearly_visible = (
-            nose_stats.get("valid", False) and
-            nose_skin > 0.84 and
-            nose_stats["dark_ratio"] < 0.18 and
-            nose_stats["edge_density"] < 0.055
-        )
-        mask_nose_mouth_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            not pose_unstable and  # [2026-06-09 Fix] 低頭/姿態不穩時膚色偵測失準，不判定口鼻遮擋
-            lower_box_stats["valid"] and
-            nose_stats.get("valid", False) and
-            face_mean >= 70 and
-            face_skin > 0.50 and  # [2026-06-09 Fix v2] face_skin<0.50=全臉膚色偵測崩壞(低頭/光線)，結果不可信
-            mouth_skin < 0.32 and
-            lower_box_skin < 0.42 and
-            nose_skin < 0.80 and
-            lower_box_stats["saturation_mean"] > face_stats["saturation_mean"] - 8.0 and
-            lower_box_stats["edge_density"] > 0.018
-        )
-        small_face_mask_nose_mouth_cover = (
-            300.0 <= face_box_w < 430.0 and
-            eye_dist > 180.0 and
-            not severe_face_underexposed and
-            lower_box_stats["valid"] and
-            nose_stats.get("valid", False) and
-            face_mean >= 70 and
-            mouth_skin < 0.12 and
-            lower_skin < 0.48 and
-            lower_box_skin < 0.35 and
-            lower_box_stats["edge_density"] > 0.025 and
-            mouth_stats["saturation_mean"] > face_stats["saturation_mean"] + 6.0 and
-            lower_box_stats["saturation_mean"] > face_stats["saturation_mean"] - 6.0
-        )
-        smooth_light_mask_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            not pose_unstable and
-            lower_box_stats["valid"] and
-            mouth_skin < 0.45 and
-            lower_box_skin < 0.45 and
-            lower_box_stats["edge_density"] < 0.035 and
-            lower_box_stats["dark_ratio"] < 0.15 and
-            face_mean >= 80
-        )
-        visible_nose_mouth_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            lower_box_stats["valid"] and
-            nose_clearly_visible and
-            mouth_skin < 0.72 and
-            lower_box_skin < 0.68 and
-            lower_box_stats["edge_density"] > 0.035 and
-            lower_box_stats["saturation_mean"] < face_stats["saturation_mean"] - 20.0
-        )
-        lower_box_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            lower_box_stats["valid"] and
-            not mouth_nose_clearly_visible and
-            face_mean >= 70 and
-            lower_box_mean < max(92.0, face_mean * 0.78) and
-            lower_box_stats["dark_ratio"] > 0.32 and
-            lower_box_skin < max(0.28, face_skin * 0.62)
-        ) or (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            lower_box_stats["valid"] and
-            not mouth_nose_clearly_visible and
-            face_mean >= 70 and
-            lower_box_mean < max(90.0, face_mean * 0.72) and
-            lower_box_stats["dark_ratio"] > 0.50 and
-            lower_box_skin < 0.35 and
-            cloth_texture
-        )
-        patterned_lower_cover = (
-            lower_box_stats["valid"] and
-            not lower_face_skin_visible and
-            face_mean >= 70 and
-            eye_dist > 150 and
-            lower_box_mean < face_mean - 4.0 and
-            lower_box_stats["std_y"] > 24.0 and
-            lower_box_stats["edge_density"] > max(0.060, face_stats["edge_density"] * 1.15) and
-            lower_box_stats["saturation_mean"] < face_stats["saturation_mean"] - 12.0
-        )
-        patterned_lower_cover_bright = (
-            pose_unstable and
-            lower_box_stats["valid"] and
-            not lower_face_skin_visible and
-            face_mean >= 70 and
-            eye_dist > 150 and
-            lower_box_stats["std_y"] > 30.0 and
-            lower_box_stats["edge_density"] > max(0.055, face_stats["edge_density"] * 1.25) and
-            lower_box_stats["saturation_mean"] < face_stats["saturation_mean"] - 15.0
-        )
-        skin_colored_lower_cover = (
-            pose_unstable and
-            face_mean >= 60 and
-            eye_dist > 150 and
-            mouth_skin > 0.90 and
-            nose_skin > 0.82 and
-            lower_skin > 0.92 and
-            lower_box_skin > 0.90 and
-            mouth_skin - face_skin > 0.04 and
-            mouth_mean > face_mean + 4.0 and
-            lower_mean > face_mean + 3.0 and
-            mouth_stats["dark_ratio"] < 0.10
-        )
-        skin_colored_mouth_cover = (
-            pose_unstable and
-            face_mean >= 60 and
-            eye_dist > 150 and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            mouth_skin > 0.94 and
-            nose_skin > 0.88 and
-            lower_skin > 0.86 and
-            lower_box_skin > 0.86 and
-            mouth_mean > face_mean + 10.0 and
-            lower_mean > face_mean + 6.0 and
-            mouth_stats["dark_ratio"] < 0.11 and
-            lower_box_stats["dark_ratio"] < 0.18 and
-            mouth_stats["edge_density"] < 0.024 and
-            lower_box_stats["edge_density"] < 0.024
-        )
-        low_head_visible_nose = (
-            generic_lower_resolution_ok and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            -22.0 <= gaze["pitch"] <= -10.0 and
-            abs(gaze["yaw"]) <= 14.0 and
-            local_v_ratio < 0.52 and
-            nose_skin > 0.92 and
-            mouth_skin > 0.90 and
-            nose_stats["dark_ratio"] < 0.16 and
-            mouth_stats["dark_ratio"] < 0.16 and
-            nose_stats["edge_density"] < 0.036 and
-            mouth_stats["edge_density"] < 0.038
-        )
-        hood_visible_nose_mouth = (
-            generic_lower_resolution_ok and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            not severe_face_underexposed and
-            abs(gaze["yaw"]) <= 12.0 and
-            abs(gaze["roll"]) <= 12.0 and
-            0.55 <= local_v_ratio <= 1.25 and
-            nose_skin > 0.92 and
-            mouth_skin > 0.90 and
-            nose_stats["dark_ratio"] < 0.16 and
-            mouth_stats["dark_ratio"] < 0.16 and
-            nose_stats["edge_density"] < 0.020 and
-            mouth_stats["edge_density"] < 0.020 and
-            face_stats["dark_ratio"] > 0.24 and
-            lower_box_stats["dark_ratio"] > 0.24 and
-            lower_box_skin < 0.82 and
-            near_face_skin_component_ratio < 0.14 and
-            not skin_component["side_adjacent"]
-        )
-        skin_colored_nose_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            not low_head_visible_nose and
-            not hood_visible_nose_mouth and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            face_mean >= 60 and
-            nose_skin > 0.90 and
-            mouth_skin > 0.90 and
-            nose_stats["mean_y"] > face_mean + 10.0 and
-            mouth_mean > face_mean + 8.0 and
-            nose_stats["dark_ratio"] < 0.16 and
-            nose_stats["edge_density"] < 0.028 and
-            nose_stats["laplacian"] < 30.0 and
-            lower_stats["saturation_mean"] < face_stats["saturation_mean"] - 2.0 and
-            lower_box_skin < 0.78 and
-            lower_box_stats["dark_ratio"] > 0.26
-        )
-        high_head_visible_lower_face = (
-            generic_lower_resolution_ok and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            gaze["pitch"] > 6.0 and
-            local_v_ratio > 1.35 and
-            abs(gaze["yaw"]) <= 18.0 and
-            abs(gaze["roll"]) <= 10.0 and
-            mouth_skin > 0.88 and
-            nose_skin > 0.88 and
-            lower_box_skin > 0.82 and
-            mouth_stats["dark_ratio"] < 0.24 and
-            nose_stats["dark_ratio"] < 0.18 and
-            lower_box_stats["dark_ratio"] < 0.24 and
-            mouth_stats["edge_density"] < 0.012 and
-            nose_stats["edge_density"] < 0.012 and
-            lower_box_stats["edge_density"] < 0.014
-        )
-        high_head_closed_eye_visible_lower_face = (
-            generic_lower_resolution_ok and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            not severe_face_underexposed and
-            gaze["pitch"] > 6.0 and
-            1.15 <= local_v_ratio <= 1.45 and
-            gaze["ear"] is not None and
-            gaze["ear"] < 0.12 and
-            abs(gaze["yaw"]) <= 12.0 and
-            abs(gaze["roll"]) <= 10.0 and
-            nose_skin > 0.92 and
-            mouth_skin > 0.93 and
-            mouth_stats["dark_ratio"] < 0.14 and
-            nose_stats["dark_ratio"] < 0.14 and
-            mouth_stats["edge_density"] < 0.012 and
-            nose_stats["edge_density"] < 0.012 and
-            near_face_skin_component_ratio < 0.20
-        )
-        normal_pose_visible_lower_face = (
-            generic_lower_resolution_ok and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            not severe_face_underexposed and
-            abs(gaze["pitch"]) <= 8.0 and
-            abs(gaze["yaw"]) <= 15.0 and
-            abs(gaze["roll"]) <= 10.0 and
-            0.70 <= local_v_ratio <= 1.05 and
-            nose_skin > 0.92 and
-            mouth_skin > 0.90 and
-            lower_box_skin > 0.86 and
-            nose_stats["dark_ratio"] < 0.16 and
-            mouth_stats["dark_ratio"] < 0.16 and
-            lower_box_stats["dark_ratio"] < 0.18 and
-            near_face_skin_component_ratio > 0.48 and
-            not skin_component["side_adjacent"]
-        )
-        skin_colored_nose_mouth_hand_cover = (
-            generic_lower_resolution_ok and
-            (pose_occlusion_context or lower_box_stats["mean_y"] > face_mean + 8.0) and # [2026-06-09 Fix v4] Allow normal pose if bright hand is present
-            not high_head_visible_lower_face and
-            not high_head_closed_eye_visible_lower_face and
-            not hood_visible_nose_mouth and
-            not normal_pose_visible_lower_face and
-            not mouth_nose_clearly_visible and  # [2026-06-09 Fix v2] 口鼻膚色完美可見(>0.85)時不觸發
-            not (mouth_skin > 0.95 and nose_skin > 0.95 and lower_box_stats["mean_y"] < face_mean + 8.0) and # [2026-06-09 Fix v3] 完全膚色且無遮擋且不亮時才放行，若太亮可能是手
-
-
-            -12.0 <= gaze["pitch"] <= 14.0 and
-            0.52 <= local_v_ratio <= 1.28 and
-            abs(gaze["yaw"]) <= 15.0 and
-            abs(gaze["roll"]) <= 15.0 and
-            not severe_face_underexposed and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            face_skin > 0.72 and
-            mouth_skin > 0.88 and
-            nose_skin > 0.86 and
-            lower_skin > 0.76 and
-            lower_box_skin > 0.78 and
-            mouth_stats["edge_density"] < 0.040 and
-            nose_stats["edge_density"] < 0.035 and
-            lower_box_stats["edge_density"] < 0.032 and
-            lower_box_stats["laplacian"] < 35.0 and
-            mouth_stats["laplacian"] < 36.0
-        )
-        skin_colored_palm_nose_mouth_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            face_mean >= 60 and
-            face_skin > 0.70 and
-            mouth_skin > 0.94 and
-            nose_skin > 0.88 and
-            lower_skin > 0.92 and
-            lower_box_skin > 0.88 and
-            mouth_mean > face_mean + 12.0 and
-            lower_mean > face_mean + 10.0 and
-            mouth_stats["dark_ratio"] < 0.12 and
-            nose_stats["dark_ratio"] < 0.14 and
-            lower_box_stats["dark_ratio"] < 0.14 and
-            mouth_stats["edge_density"] < 0.020 and
-            nose_stats["edge_density"] < 0.020 and
-            lower_box_stats["edge_density"] < 0.020 and
-            mouth_stats["laplacian"] < 30.0 and
-            nose_stats["laplacian"] < 30.0 and
-            lower_box_stats["laplacian"] < 30.0
-        )
-        skin_colored_palm_nose_mouth_tip_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            face_mean >= 60 and
-            face_skin > 0.70 and
-            mouth_skin > 0.98 and
-            nose_skin > 0.92 and
-            lower_skin > 0.94 and
-            lower_box_skin > 0.90 and
-            mouth_mean > face_mean + 18.0 and
-            lower_mean > face_mean + 10.0 and
-            nose_stats["mean_y"] <= face_mean + 2.0 and
-            0.13 <= nose_stats["dark_ratio"] < 0.18 and
-            mouth_stats["dark_ratio"] < 0.05 and
-            lower_box_stats["dark_ratio"] < 0.10 and
-            mouth_stats["edge_density"] < 0.026 and
-            lower_box_stats["edge_density"] < 0.026 and
-            mouth_stats["laplacian"] < 35.0 and
-            lower_box_stats["laplacian"] < 35.0
-        )
-        skin_colored_palm_mouth_cover = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            face_mean >= 60 and
-            face_skin > 0.70 and
-            mouth_skin > 0.96 and
-            lower_skin > 0.94 and
-            lower_box_skin > 0.90 and
-            mouth_mean > face_mean + 15.0 and
-            lower_mean > face_mean + 10.0 and
-            lower_box_mean > face_mean + 12.0 and
-            mouth_stats["dark_ratio"] < 0.07 and
-            lower_box_stats["dark_ratio"] < 0.10 and
-            mouth_stats["edge_density"] < 0.026 and
-            lower_box_stats["edge_density"] < 0.026 and
-            mouth_stats["laplacian"] < 35.0 and
-            lower_box_stats["laplacian"] < 35.0
-        )
-        skin_colored_palm_mouth_cover_lower_box = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            face_mean >= 60 and
-            face_skin > 0.70 and
-            mouth_skin > 0.94 and
-            lower_skin > 0.90 and
-            lower_box_skin > 0.90 and
-            mouth_mean > face_mean + 6.0 and
-            lower_mean > face_mean + 9.0 and
-            lower_box_mean > face_mean + 12.0 and
-            mouth_stats["dark_ratio"] < 0.18 and
-            lower_box_stats["dark_ratio"] < 0.10 and
-            mouth_stats["edge_density"] < 0.030 and
-            lower_box_stats["edge_density"] < 0.026 and
-            mouth_stats["laplacian"] < 36.0 and
-            lower_box_stats["laplacian"] < 26.0
-        )
-
-        eye_band_stats = eye_metrics.get("eye_band", {}) if isinstance(eye_metrics, dict) else {}
-        left_eye_stats = eye_metrics.get("left_eye", {}) if isinstance(eye_metrics, dict) else {}
-        right_eye_stats = eye_metrics.get("right_eye", {}) if isinstance(eye_metrics, dict) else {}
-        normal_frontal_detail_context = (
-            face_box_w >= 100.0 and
-            not severe_face_underexposed and
-            abs(gaze["yaw"]) <= 16.0 and
-            abs(gaze["roll"]) <= 15.0 and
-            -18.0 <= gaze["pitch"] <= 10.0 and
-            0.45 <= local_v_ratio <= 1.05 and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"]
-        )
-        lower_feature_missing_score = 0
-        lower_feature_missing_score += int(mouth_skin > 0.80)
-        lower_feature_missing_score += int(nose_skin > 0.80)
-        lower_feature_missing_score += int(lower_box_skin > 0.78)
-        lower_feature_missing_score += int(mouth_stats["edge_density"] < 0.050)
-        lower_feature_missing_score += int(nose_stats["edge_density"] < 0.075)
-        lower_feature_missing_score += int(lower_box_stats["edge_density"] < 0.050)
-        lower_feature_missing_score += int(near_face_skin_component_ratio > 0.32)
-        lower_feature_missing_score += int(
-            skin_component["side_adjacent"] or
-            skin_component["vertical_overlap_ratio"] > 0.36 or
-            near_face_foreground_distance_ratio <= 0.02
-        )
-        lower_feature_foreground_evidence = (
-            near_face_foreground_occlusion or
-            near_lens_foreground_occlusion or
-            near_face_skin_component_ratio >= 0.24 or
-            (
-                near_face_skin_component_ratio >= 0.18 and
-                (
-                    skin_component["side_adjacent"] or
-                    skin_component["vertical_overlap_ratio"] > 0.36
-                )
-            )
-        )
-        lower_feature_detail_loss = (
-            normal_frontal_detail_context and
-            lower_feature_missing_score >= (9 if face_mean < 105.0 else 7) and
-            lower_feature_foreground_evidence and
-            (
-                near_face_skin_component_ratio >= 0.18 or
-                mouth_stats["edge_density"] < 0.020 or
-                nose_stats["edge_density"] < 0.055 or
-                lower_box_stats["edge_density"] < 0.040 or
-                mouth_stats["laplacian"] < 22.0 or
-                nose_stats["laplacian"] < 40.0
-            )
-        )
-        broad_feature_visibility_loss = (
-            face_box_w >= 430.0 and
-            not severe_face_underexposed and
-            nose_stats.get("valid", False) and
-            lower_box_stats["valid"] and
-            -16.0 <= gaze["pitch"] <= 10.0 and
-            abs(gaze["yaw"]) <= 18.5 and
-            abs(gaze["roll"]) <= 15.0 and
-            0.42 <= local_v_ratio <= 1.08 and
-            lower_feature_missing_score >= (8 if face_mean < 105.0 else 6) and
-            not mouth_nose_clearly_visible and
-            not high_head_visible_lower_face and
-            not high_head_closed_eye_visible_lower_face and
-            not hood_visible_nose_mouth and
-            (
-                near_face_skin_component_ratio >= 0.28 or
-                (
-                    skin_component["side_adjacent"] and
-                    skin_component["vertical_overlap_ratio"] > 0.58 and
-                    skin_component["height_ratio"] > 0.48
-                )
-            ) and
-            (
-                mouth_stats["edge_density"] < 0.024 or
-                mouth_stats["laplacian"] < 22.0 or
-                nose_stats["edge_density"] < 0.050 or
-                lower_box_stats["edge_density"] < 0.032
-            )
-        )
-        skin_like_lower_feature_loss = (
-            (lower_feature_detail_loss or broad_feature_visibility_loss) and
-            not high_head_visible_lower_face and
-            not high_head_closed_eye_visible_lower_face and
-            not hood_visible_nose_mouth and
-            not (
-                mouth_skin > 0.95 and
-                nose_skin > 0.95 and
-                lower_box_skin > 0.95 and
-                lower_box_mean < face_mean + 8.0 and
-                near_face_skin_component_ratio < 0.30
-            )
-        )
-        mouth_expression_deformation = (
-            normal_frontal_detail_context and
-            near_face_skin_component_ratio < 0.30 and
-            0.62 <= local_v_ratio <= 0.95 and
-            mouth_stats["dark_ratio"] > 0.18 and
-            (
-                (mouth_skin < 0.88 and mouth_stats["edge_density"] < 0.055) or
-                (mouth_skin > 0.90 and mouth_stats["edge_density"] < 0.023) or
-                (mouth_skin < 0.91 and lower_box_skin < 0.90 and mouth_stats["dark_ratio"] > 0.22) or
-                (
-                    gaze["ear"] is not None and
-                    gaze["ear"] < 0.20 and
-                    lower_box_skin < 0.88
-                )
-            )
-        )
-        cheek_squeeze_deformation = (
-            normal_frontal_detail_context and
-            0.45 <= local_v_ratio <= 0.62 and
-            abs(gaze["pitch"]) <= 8.0 and
-            near_face_skin_component_ratio > 0.50 and
-            lower_box_skin > 0.78 and
-            mouth_skin < 0.78 and
-            mouth_stats["dark_ratio"] > 0.45
-        )
-        expression_deformation = (
-            mouth_expression_deformation or cheek_squeeze_deformation
-        )
-        large_side_skin_eye_hand_cover = (
-            isinstance(eye_metrics, dict) and
-            not eye_metrics.get("eye_occluded", False) and
-            eye_metrics.get("reason") == "shadowed_skin_visible" and
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            face_box_w >= 540.0 and
-            abs(gaze["pitch"]) <= 13.0 and
-            abs(gaze["yaw"]) <= 32.0 and
-            abs(gaze["roll"]) <= 15.0 and
-            skin_component["side_adjacent"] and
-            0.12 <= near_face_skin_component_ratio <= 0.55 and
-            skin_component["vertical_overlap_ratio"] > 0.65 and
-            skin_component["height_ratio"] > 0.48 and
-            eye_band_stats.get("skin_ratio", 0.0) > 0.90 and
-            eye_band_stats.get("dark_ratio", 1.0) < 0.18 and
-            eye_band_stats.get("edge_density", 1.0) < 0.032 and
-            left_eye_stats.get("skin_ratio", 0.0) > 0.82 and
-            right_eye_stats.get("skin_ratio", 0.0) > 0.82 and
-            abs(left_eye_stats.get("mean_y", 0.0) -
-                right_eye_stats.get("mean_y", 0.0)) > 20.0
-        )
-        large_center_skin_eye_hand_cover = (
-            isinstance(eye_metrics, dict) and
-            not eye_metrics.get("eye_occluded", False) and
-            eye_metrics.get("reason") == "shadowed_skin_visible" and
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            face_box_w >= 540.0 and
-            abs(gaze["pitch"]) <= 8.0 and
-            abs(gaze["yaw"]) <= 26.0 and
-            abs(gaze["roll"]) <= 10.0 and
-            0.24 <= near_face_skin_component_ratio <= 0.60 and
-            skin_component["vertical_overlap_ratio"] > 0.50 and
-            skin_component["height_ratio"] > 0.50 and
-            eye_band_stats.get("skin_ratio", 0.0) > 0.86 and
-            0.14 < eye_band_stats.get("dark_ratio", 0.0) < 0.24 and
-            eye_band_stats.get("edge_density", 1.0) < 0.010 and
-            max(left_eye_stats.get("dark_ratio", 0.0),
-                right_eye_stats.get("dark_ratio", 0.0)) > 0.25 and
-            max(left_eye_stats.get("edge_density", 1.0),
-                right_eye_stats.get("edge_density", 1.0)) < 0.014 and
-            abs(left_eye_stats.get("mean_y", 0.0) -
-                right_eye_stats.get("mean_y", 0.0)) > 6.5
-        )
-        broad_eye_skin_hand_cover = (
-            isinstance(eye_metrics, dict) and
-            not eye_metrics.get("eye_occluded", False) and
-            eye_metrics.get("reason") == "shadowed_skin_visible" and
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            abs(gaze["pitch"]) <= 15.0 and
-            lower_box_stats["valid"] and
-            eye_band_stats.get("skin_ratio", 0.0) > 0.86 and
-            0.12 < eye_band_stats.get("dark_ratio", 0.0) < 0.24 and
-            eye_band_stats.get("edge_density", 1.0) < 0.024 and
-            eye_band_stats.get("laplacian", 999.0) < 12.0 and  # [2026-06-09 Fix] 22->12: prevent false positives on clear skin
-            left_eye_stats.get("skin_ratio", 0.0) > 0.82 and
-            right_eye_stats.get("skin_ratio", 0.0) > 0.82 and
-            max(left_eye_stats.get("edge_density", 1.0),
-                right_eye_stats.get("edge_density", 1.0)) < 0.032 and
-            abs(left_eye_stats.get("mean_y", 0.0) -
-                right_eye_stats.get("mean_y", 0.0)) < 20.0 and
-            eye_band_stats.get("saturation_mean", 0.0) > face_stats["saturation_mean"] + 4.0 and
-            lower_box_stats["dark_ratio"] > 0.28 and
-            lower_box_skin < 0.82 and
-            mouth_mean < face_mean - 3.0
-        )
-        skin_like_eye_feature_cover = (
-            isinstance(eye_metrics, dict) and
-            not eye_metrics.get("eye_occluded", False) and
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            abs(gaze["pitch"]) <= 15.0 and
-            abs(gaze["yaw"]) <= 15.0 and
-            abs(gaze["roll"]) <= 15.0 and
-            face_skin > 0.86 and
-            eye_band_stats.get("skin_ratio", 0.0) > 0.90 and
-            left_eye_stats.get("skin_ratio", 0.0) > 0.86 and
-            right_eye_stats.get("skin_ratio", 0.0) > 0.94 and
-            max(left_eye_stats.get("bright_ratio", 1.0),
-                right_eye_stats.get("bright_ratio", 1.0)) < 0.035 and
-            max(left_eye_stats.get("specular_ratio", 1.0),
-                right_eye_stats.get("specular_ratio", 1.0)) < 0.006 and
-            (
-                abs(left_eye_stats.get("mean_y", 0.0) -
-                    right_eye_stats.get("mean_y", 0.0)) > 28.0 or
-                (
-                    left_eye_stats.get("skin_ratio", 0.0) > 0.93 and
-                    right_eye_stats.get("skin_ratio", 0.0) > 0.93 and
-                    eye_band_stats.get("edge_density", 0.0) > 0.040 and
-                    max(left_eye_stats.get("laplacian", 999.0),
-                        right_eye_stats.get("laplacian", 999.0)) < 62.0
-                )
-            ) and
-            mouth_stats["laplacian"] < 36.0 and
-            mouth_mean < face_mean - 8.0
-        )
-        face_deformation = (
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            abs(gaze["yaw"]) <= 18.0 and
-            abs(gaze["roll"]) <= 15.0 and
-            not (gaze["pitch"] > 14.0 and local_v_ratio > 1.18) and
-            0.75 <= local_v_ratio <= 2.20 and
-            nose_stats.get("valid", False) and
-            nose_skin > 0.82 and
-            mouth_skin > 0.74 and
-            nose_stats["dark_ratio"] < 0.22 and
-            near_face_skin_component_ratio < 0.45 and
-            not near_face_foreground_occlusion and
-            (
-                (
-                    gaze["ear"] is not None and
-                    gaze["ear"] < 0.16 and
-                    (
-                        local_v_ratio <= 1.18 or
-                        (1.18 < local_v_ratio <= 1.45 and gaze["ear"] < 0.08) or
-                        (local_v_ratio > 1.45 and gaze["ear"] < 0.08)
-                    )
-                ) or
-                (mouth_skin < 0.84 and mouth_stats["dark_ratio"] > 0.18) or
-                (
-                    local_v_ratio > 1.45 and
-                    mouth_stats["dark_ratio"] > 0.12 and
-                    mouth_stats["edge_density"] < 0.012
-                ) or
-                (
-                    local_v_ratio > 1.18 and
-                    gaze["pitch"] <= 6.0 and
-                    eye_band_stats.get("dark_ratio", 0.0) > 0.16 and
-                    eye_band_stats.get("edge_density", 1.0) < 0.014
-                ) or
-                (
-                    local_v_ratio < 1.02 and
-                    gaze["ear"] is not None and
-                    gaze["ear"] < 0.09 and
-                    eye_band_stats.get("dark_ratio", 0.0) > 0.16 and
-                    eye_band_stats.get("edge_density", 1.0) < 0.010
-                )
-            )
-        ) or expression_deformation
-
-        result["low_head_visible_nose"] = bool(low_head_visible_nose)
-        result["high_head_visible_lower_face"] = bool(
-            high_head_visible_lower_face)
-        result["high_head_closed_eye_visible_lower_face"] = bool(
-            high_head_closed_eye_visible_lower_face)
-        result["hood_visible_nose_mouth"] = bool(hood_visible_nose_mouth)
-        result["normal_pose_visible_lower_face"] = bool(
-            normal_pose_visible_lower_face)
-        result["face_deformation"] = bool(face_deformation)
-        result["expression_deformation"] = bool(expression_deformation)
-        result["mouth_expression_deformation"] = bool(
-            mouth_expression_deformation)
-        result["cheek_squeeze_deformation"] = bool(
-            cheek_squeeze_deformation)
-        result["skin_like_lower_feature_loss"] = bool(
-            skin_like_lower_feature_loss)
-        result["lower_feature_detail_loss"] = bool(
-            lower_feature_detail_loss)
-        result["broad_feature_visibility_loss"] = bool(
-            broad_feature_visibility_loss)
-        result["lower_feature_foreground_evidence"] = bool(
-            lower_feature_foreground_evidence)
-        result["lower_feature_missing_score"] = int(
-            lower_feature_missing_score)
-        result["large_side_skin_eye_hand_cover"] = bool(
-            large_side_skin_eye_hand_cover)
-        result["large_center_skin_eye_hand_cover"] = bool(
-            large_center_skin_eye_hand_cover)
-
-        foreground_feature_occlusion_over_deformation = (
-            face_deformation and
-            generic_lower_resolution_ok and
-            not severe_face_underexposed and
-            (
-                near_face_skin_component_ratio >= 0.24 or
-                broad_feature_visibility_loss
-            ) and
-            eye_band_stats.get("skin_ratio", 0.0) > 0.90 and
-            abs(gaze["yaw"]) <= 18.0 and
-            abs(gaze["roll"]) <= 15.0
-        )
-        result["foreground_feature_occlusion_over_deformation"] = bool(
-            foreground_feature_occlusion_over_deformation)
-        if foreground_feature_occlusion_over_deformation:
-            eye_metrics["eye_occluded"] = True
-            eye_metrics["reason"] = "skin_feature_occlusion_over_deformation"
-            eye_metrics["occluded_eye_side"] = "both"
-            result["eye_occlusion"] = eye_metrics
-            result["face_occluded"] = True
-            result["reason"] = eye_metrics["reason"]
-            return result
-
-        if face_deformation:
-            result["reason"] = "face_deformation"
-            return result
-
-        if large_side_skin_eye_hand_cover or large_center_skin_eye_hand_cover or broad_eye_skin_hand_cover or skin_like_eye_feature_cover:
-            eye_metrics["eye_occluded"] = True
-            if large_side_skin_eye_hand_cover or large_center_skin_eye_hand_cover:
-                eye_metrics["reason"] = (
-                    "large_side_skin_eye_hand_cover"
-                    if large_side_skin_eye_hand_cover
-                    else "large_center_skin_eye_hand_cover"
-                )
-                eye_metrics["occluded_eye_side"] = (
-                    left_eye_stats.get("dark_ratio", 0.0) > right_eye_stats.get("dark_ratio", 0.0)
-                    and (eye_metrics.get("left_eye_subject_side") or "left")
-                    or (eye_metrics.get("right_eye_subject_side") or "right")
-                )
-            elif skin_like_eye_feature_cover and abs(left_eye_stats.get("mean_y", 0.0) -
-                                                    right_eye_stats.get("mean_y", 0.0)) > 28.0:
-                eye_metrics["reason"] = "single_eye_skin_hand_cover"
-                eye_metrics["occluded_eye_side"] = (
-                    left_eye_stats.get("mean_y", 0.0) < right_eye_stats.get("mean_y", 0.0)
-                    and (eye_metrics.get("left_eye_subject_side") or "left")
-                    or (eye_metrics.get("right_eye_subject_side") or "right")
-                )
-            else:
-                eye_metrics["reason"] = "both_eye_skin_hand_cover"
-                eye_metrics["occluded_eye_side"] = "both"
-            result["eye_occlusion"] = eye_metrics
-            result["face_occluded"] = True
-            result["reason"] = eye_metrics["reason"]
-            return result
-
-        lower_face_occluded = (
-            (lower_much_darker and mouth_much_darker) or
-            (skin_missing_lower_face and cloth_texture) or
-            mask_nose_mouth_cover or
-            small_face_mask_nose_mouth_cover or
-            smooth_light_mask_cover or  # [2026-06-09 Fix] Add smooth light mask cover
-            visible_nose_mouth_cover or
-            skin_colored_palm_nose_mouth_cover or
-            skin_colored_palm_nose_mouth_tip_cover or
-            skin_colored_palm_mouth_cover or
-            skin_colored_palm_mouth_cover_lower_box or
-            skin_colored_nose_mouth_hand_cover or
-            nose_mouth_cover or
-            lower_box_cover or
-            patterned_lower_cover or
-            patterned_lower_cover_bright or
-            skin_colored_lower_cover or
-            skin_colored_mouth_cover or
-            skin_colored_nose_cover or
-            skin_like_lower_feature_loss or
-            near_lens_foreground_occlusion or
-            near_face_foreground_occlusion
-        )
-
-        if lower_face_occluded:
-            result["lower_face_occluded"] = True
-            result["face_occluded"] = True
-            if near_face_foreground_occlusion:
-                result["reason"] = "near_face_foreground_occlusion"
-            elif near_lens_foreground_occlusion:
-                result["reason"] = "near_lens_foreground_occlusion"
-            elif visible_nose_mouth_cover:
-                result["reason"] = "visible_nose_mouth_cover"
-            elif mask_nose_mouth_cover:
-                result["reason"] = "mask_nose_mouth_cover"
-            elif small_face_mask_nose_mouth_cover:
-                result["reason"] = "small_face_mask_nose_mouth_cover"
-            elif skin_colored_palm_nose_mouth_cover:
-                result["reason"] = "skin_colored_palm_nose_mouth_cover"
-            elif skin_colored_palm_nose_mouth_tip_cover:
-                result["reason"] = "skin_colored_palm_nose_mouth_tip_cover"
-            elif skin_colored_palm_mouth_cover:
-                result["reason"] = "skin_colored_palm_mouth_cover"
-            elif skin_colored_palm_mouth_cover_lower_box:
-                result["reason"] = "skin_colored_palm_mouth_cover_lower_box"
-            elif skin_colored_nose_mouth_hand_cover:
-                result["reason"] = "skin_colored_nose_mouth_hand_cover"
-            elif nose_mouth_cover:
-                result["reason"] = "nose_mouth_occluded"
-            elif skin_colored_nose_cover:
-                result["reason"] = "skin_colored_nose_cover"
-            elif skin_like_lower_feature_loss:
-                result["reason"] = "skin_like_lower_feature_loss"
-            elif skin_colored_mouth_cover:
-                result["reason"] = "skin_colored_mouth_cover"
-            elif skin_colored_lower_cover:
-                result["reason"] = "skin_colored_lower_face_cover"
-            elif patterned_lower_cover_bright:
-                result["reason"] = "patterned_lower_face_cover_bright"
-            elif patterned_lower_cover:
-                result["reason"] = "patterned_lower_face_cover"
-            elif skin_missing_lower_face:
-                result["reason"] = "lower_face_skin_missing"
-            elif lower_box_cover:
-                result["reason"] = "lower_face_cover"
-            else:
-                result["reason"] = "dark_lower_face_cover"
-
-        return result
-    except Exception as e:
-        LOGGER.error(f"Face occlusion analysis failed: {e}")
-        result["reason"] = "error"
-        return result
-
-
-def describe_face_occlusion(metrics):
-    """Return user-facing detail for an occlusion quality reject."""
-    detail = {
-        "display_text": "請完整露出臉部",
-        "voice_text": "請完整露出臉部",
-        "voice_key": "hint_face_visible",
-        "quality_msg": "臉部遮擋 (FaceOcclusion)",
-        "part": "face",
-    }
-    if not isinstance(metrics, dict):
-        return detail
-
-    eye_metrics = metrics.get("eye_occlusion", {})
-    if isinstance(eye_metrics, dict) and eye_metrics.get("eye_occluded", False):
-        side = eye_metrics.get("occluded_eye_side", "")
-        # [2026-06-09 Fix] Merge left/right/both eye occlusion display and voice texts
-        detail.update({
-            "display_text": "眼部遮擋",
-            "voice_text": "眼部遮擋",
-            "voice_key": "hint_eye_occluded",
-            "quality_msg": f"眼部遮擋 (EyeOcclusion{'Both' if side == 'both' else side.capitalize()})",
-            "part": "both_eyes" if side == "both" else f"{side}_eye",
-        })
-        return detail
-
-    reason = str(metrics.get("reason", ""))
-    if reason in (
-        "nose_mouth_occluded",
-        "mask_nose_mouth_cover",
-        "small_face_mask_nose_mouth_cover",
-        "skin_colored_palm_nose_mouth_cover",
-        "skin_colored_palm_nose_mouth_tip_cover",
-        "skin_colored_nose_mouth_hand_cover",
-        "skin_like_lower_feature_loss",
-    ):
-        detail.update({
-            "display_text": "無法識別" if reason == "skin_like_lower_feature_loss" else "口鼻被遮擋",
-            "voice_text": "無法識別" if reason == "skin_like_lower_feature_loss" else "口鼻被遮擋",
-            "voice_key": "hint_unrecognized" if reason == "skin_like_lower_feature_loss" else "hint_nose_mouth_occluded",
-            "quality_msg": "臉部細節遮擋 (FaceDetailOcclusion)" if reason == "skin_like_lower_feature_loss" else "口鼻遮擋 (NoseMouthOcclusion)",
-            "part": "nose_mouth",
-        })
-    elif reason in ("skin_colored_nose_cover",):
-        detail.update({
-            "display_text": "鼻子被遮擋",
-            "voice_text": "鼻子被遮擋",
-            "voice_key": "hint_nose_occluded",
-            "quality_msg": "鼻子遮擋 (NoseOcclusion)",
-            "part": "nose",
-        })
-    elif reason in (
-        "skin_colored_mouth_cover",
-        "skin_colored_palm_mouth_cover",
-        "skin_colored_palm_mouth_cover_lower_box",
-        "visible_nose_mouth_cover",
-    ):
-        detail.update({
-            "display_text": "嘴巴被遮擋",
-            "voice_text": "嘴巴被遮擋",
-            "voice_key": "hint_mouth_occluded",
-            "quality_msg": "嘴巴遮擋 (MouthOcclusion)",
-            "part": "mouth",
-        })
-    elif reason in (
-        "skin_colored_lower_face_cover",
-        "patterned_lower_face_cover_bright",
-        "patterned_lower_face_cover",
-        "lower_face_skin_missing",
-        "lower_face_cover",
-        "dark_lower_face_cover",
-    ):
-        detail.update({
-            "display_text": "口鼻被遮擋",
-            "voice_text": "口鼻被遮擋",
-            "voice_key": "hint_nose_mouth_occluded",
-            "quality_msg": "口鼻遮擋 (NoseMouthOcclusion)",
-            "part": "nose_mouth",
-        })
-    return detail
-
-
-def analyze_head_cover_shadow(frame, mesh_points=None, points=None, box=None):
-    """Detect strong hood/veil shadow around the face without using identity gap."""
-    result = {
-        "is_head_cover_shadow": False,
-        "reason": "pass",
-    }
-
-    try:
-        if frame is None or box is None:
-            result["reason"] = "no_frame_or_box"
-            return result
-
-        frame_h, frame_w = frame.shape[:2]
-        x1, y1, x2, y2 = box
-        face_rect = _clip_roi(x1, y1, x2, y2, frame_w, frame_h)
-        if face_rect is None:
-            result["reason"] = "invalid_face_rect"
-            return result
-
-        mesh = None
-        if mesh_points is not None:
-            mesh = np.asarray(mesh_points, dtype=np.float32)
-            if mesh.ndim != 2 or mesh.shape[0] < 478 or mesh.shape[1] < 2:
-                mesh = None
-
-        eye_band_rect = None
-        mouth_rect = None
-        nose_rect = None
-        lower_box_rect = None
-        eye_dist = 0.0
-
-        if mesh is not None:
-            left_idx = [33, 133, 159, 145, 160, 158, 153, 144, 468, 469, 470, 471, 472]
-            right_idx = [263, 362, 386, 374, 387, 385, 380, 373, 473, 474, 475, 476, 477]
-            mouth_idx = [0, 13, 14, 17, 61, 78, 81, 82, 87, 88, 95, 146, 178, 191, 267, 291, 308, 310, 312, 317, 318, 324, 375, 402, 415]
-            nose_idx = [1, 2, 4, 5, 94, 98, 168, 195, 197, 327]
-            eye_dist = float(np.linalg.norm(mesh[33] - mesh[263]))
-            eye_band_rect = _region_from_points(
-                np.vstack([mesh[left_idx], mesh[right_idx]]), frame_w, frame_h,
-                max(12.0, eye_dist * 0.12), max(10.0, eye_dist * 0.16)
-            )
-            mouth_rect = _region_from_points(
-                mesh[mouth_idx], frame_w, frame_h,
-                max(10.0, eye_dist * 0.12), max(10.0, eye_dist * 0.12)
-            )
-            nose_rect = _region_from_points(
-                mesh[nose_idx], frame_w, frame_h,
-                max(8.0, eye_dist * 0.08), max(8.0, eye_dist * 0.08)
-            )
-            mouth_y = float((mesh[61][1] + mesh[291][1]) / 2.0)
-        elif points is not None and len(points) >= 5:
-            pts = np.asarray(points, dtype=np.float32)
-            eye_dist = float(np.linalg.norm(pts[0] - pts[1]))
-            mouth_pts = pts[[3, 4]]
-            eye_band_rect = _region_from_points(
-                pts[[0, 1]], frame_w, frame_h,
-                max(12.0, eye_dist * 0.18), max(10.0, eye_dist * 0.16)
-            )
-            mouth_rect = _region_from_points(
-                mouth_pts, frame_w, frame_h,
-                max(12.0, eye_dist * 0.18), max(12.0, eye_dist * 0.18)
-            )
-            nose_rect = _region_from_points(
-                np.asarray([pts[2]]), frame_w, frame_h,
-                max(10.0, eye_dist * 0.10), max(10.0, eye_dist * 0.10)
-            )
-            mouth_y = float(np.mean(mouth_pts[:, 1]))
-        else:
-            result["reason"] = "no_landmarks"
-            return result
-
-        fx1, fy1, fx2, fy2 = face_rect
-        face_w = float(fx2 - fx1)
-        face_h = float(fy2 - fy1)
-        lower_start = min(fy2 - 1, max(fy1, int(round(mouth_y - max(6.0, eye_dist * 0.12)))))
-        lower_box_rect = _clip_roi(fx1, lower_start, fx2, fy2, frame_w, frame_h)
-
-        face_stats = _image_region_stats(frame, face_rect)
-        eye_stats = _image_region_stats(frame, eye_band_rect)
-        mouth_stats = _image_region_stats(frame, mouth_rect)
-        nose_stats = _image_region_stats(frame, nose_rect)
-        lower_box_stats = _image_region_stats(frame, lower_box_rect)
-
-        y_channel = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)[:, :, 0]
-        bg = y_channel[
-            max(0, fy1 - int(face_h * 1.2)):min(frame_h, fy1 + int(face_h * 0.2)),
-            max(0, fx1 - int(face_w * 0.8)):min(frame_w, fx2 + int(face_w * 0.8))
-        ]
-        bg_mean = float(np.mean(bg)) if bg.size else 0.0
-        bg_bright_ratio = float(np.mean(bg > 210)) if bg.size else 0.0
-        bg_very_bright_ratio = float(np.mean(bg > 235)) if bg.size else 0.0
-        contrast = bg_mean - face_stats["mean_y"]
-
-        result.update({
-            "face_region": face_stats,
-            "eye_band": eye_stats,
-            "mouth_region": mouth_stats,
-            "nose_region": nose_stats,
-            "lower_box_region": lower_box_stats,
-            "background_mean_y": bg_mean,
-            "background_bright_ratio": bg_bright_ratio,
-            "background_very_bright_ratio": bg_very_bright_ratio,
-            "background_face_contrast": contrast,
-            "face_width_px": face_w,
-        })
-
-        head_cover_shadow = (
-            face_w >= 430.0 and
-            face_stats["valid"] and
-            eye_stats["valid"] and
-            mouth_stats["valid"] and
-            nose_stats["valid"] and
-            lower_box_stats["valid"] and
-            face_stats["mean_y"] < 62.0 and
-            face_stats["dark_ratio"] > 0.58 and
-            face_stats["very_dark_ratio"] > 0.18 and
-            face_stats["skin_ratio"] < 0.68 and
-            face_stats["edge_density"] > 0.030 and
-            face_stats["laplacian"] > 35.0 and
-            eye_stats["dark_ratio"] > 0.45 and
-            lower_box_stats["dark_ratio"] > 0.60 and
-            nose_stats["skin_ratio"] > 0.75 and
-            mouth_stats["skin_ratio"] > 0.65 and
-            bg_bright_ratio > 0.08 and
-            bg_very_bright_ratio > 0.04 and
-            contrast > 55.0
-        )
-
-        if head_cover_shadow:
-            result["is_head_cover_shadow"] = True
-            result["reason"] = "head_cover_shadow"
-
-        return result
-    except Exception as e:
-        LOGGER.error(f"Head cover shadow analysis failed: {e}")
-        result["reason"] = "error"
-        return result
 
 def is_sunset_condition(frame, box, points):
     """
@@ -2954,9 +1102,8 @@ def enhance_low_light_frame(frame, gamma=0.72, clahe_clip=1.6, clahe_grid=(8, 8)
 
 def analyze_backlight_glare(frame, box):
     """
-    Detect light interference on the face itself. External light sources around
-    the face are intentionally ignored; only face-region washout, flare streaks,
-    and local overexposure that damages facial details should reject.
+    Detect backlight/halo glare that washes out face detail or places a bright
+    source behind a dark face. Tuned conservatively for face-recognition rejects.
     """
     try:
         h, w = frame.shape[:2]
@@ -2971,130 +1118,182 @@ def analyze_backlight_glare(frame, box):
         if face_y.size == 0:
             return {"is_backlight_glare": False}
 
+        bg_x1 = max(0, x1 - int(fw * 0.8))
+        bg_x2 = min(w, x2 + int(fw * 0.8))
+        bg_y1 = max(0, y1 - int(fh * 1.2))
+        bg_y2 = min(h, y1 + int(fh * 0.2))
+        bg_y = y_channel[bg_y1:bg_y2, bg_x1:bg_x2]
+
         face_mean = float(np.mean(face_y))
-        face_std = float(np.std(face_y))
-        face_p50 = float(np.percentile(face_y, 50))
-        face_p95 = float(np.percentile(face_y, 95))
-        face_p99 = float(np.percentile(face_y, 99))
+        bg_mean = float(np.mean(bg_y)) if bg_y.size else 0.0
+        bg_bright_ratio = float(np.mean(bg_y > 210)) if bg_y.size else 0.0
+        bg_very_bright_ratio = float(np.mean(bg_y > 235)) if bg_y.size else 0.0
+        bg_hot_ratio = float(np.mean(bg_y > 245)) if bg_y.size else 0.0
+        contrast = bg_mean - face_mean
+
+        if bg_y.size:
+            bg_hot_mask = (bg_y > 245).astype(np.uint8)
+            num, _, stats, _ = cv2.connectedComponentsWithStats(
+                bg_hot_mask, 8)
+            largest_bg_hot = (
+                int(stats[1:, cv2.CC_STAT_AREA].max()) if num > 1 else 0)
+            bg_hot_component_ratio = float(largest_bg_hot / max(1, bg_y.size))
+        else:
+            bg_hot_component_ratio = 0.0
 
         face_bgr = frame[fy1:fy2, fx1:fx2]
         face_gray = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2GRAY)
         face_lap = float(cv2.Laplacian(face_gray, cv2.CV_64F).var())
 
-        face_hsv = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2HSV)
-        upper_y1 = int(fh * 0.12)
-        upper_y2 = max(upper_y1 + 1, int(fh * 0.62))
-        upper_y = face_y[upper_y1:upper_y2, :]
-        upper_s = face_hsv[upper_y1:upper_y2, :, 1]
-        upper_h = face_hsv[upper_y1:upper_y2, :, 0]
-        upper_gray = face_gray[upper_y1:upper_y2, :]
-        upper_lap = (
-            float(cv2.Laplacian(upper_gray, cv2.CV_64F).var())
-            if upper_gray.size else 0.0
-        )
-        face_flare_streak_ratio = 0.0
-        face_flare_component_ratio = 0.0
-        face_flare_span_ratio = 0.0
-        face_flare_height_ratio = 0.0
-        if upper_y.size:
-            flare_mask = (
-                ((upper_y > 170) & (upper_s < 95)) |
-                ((upper_y > 150) & (upper_s > 20) &
-                 (upper_h >= 75) & (upper_h <= 120))
-            ).astype(np.uint8)
-            face_flare_streak_ratio = float(np.mean(flare_mask))
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        side_x1 = max(0, x1 - int(fw * 0.95))
+        side_x2 = min(w, x2 + int(fw * 0.95))
+        side_y1 = max(0, y1 - int(fh * 0.20))
+        side_y2 = min(h, y2 + int(fh * 0.90))
+        side_y = y_channel[side_y1:side_y2, side_x1:side_x2]
+        side_s = hsv[side_y1:side_y2, side_x1:side_x2, 1]
+        side_mask = np.ones(side_y.shape, dtype=np.uint8)
+        mask_x1 = max(0, fx1 - side_x1)
+        mask_x2 = min(side_x2 - side_x1, fx2 - side_x1)
+        mask_y1 = max(0, fy1 - side_y1)
+        mask_y2 = min(side_y2 - side_y1, fy2 - side_y1)
+        if mask_x2 > mask_x1 and mask_y2 > mask_y1:
+            side_mask[mask_y1:mask_y2, mask_x1:mask_x2] = 0
+        valid_side = side_mask.astype(bool)
+        if side_y.size and np.any(valid_side):
+            side_vals = side_y[valid_side]
+            side_sat = side_s[valid_side]
+            side_hue = hsv[side_y1:side_y2, side_x1:side_x2, 0][valid_side]
+            side_hot_ratio = float(np.mean(side_vals > 245))
+            side_very_bright_ratio = float(np.mean(side_vals > 235))
+            side_saturated_bright_ratio = float(
+                np.mean((side_vals > 210) & (side_sat > 55)))
+            cyan_bright = (
+                (side_vals > 175) &
+                (side_sat > 35) &
+                (side_hue >= 75) &
+                (side_hue <= 115)
+            )
+            cyan_core = (
+                (side_vals > 210) &
+                (side_sat > 45) &
+                (side_hue >= 75) &
+                (side_hue <= 115)
+            )
+            side_cyan_bright_ratio = float(np.mean(cyan_bright))
+            side_cyan_core_ratio = float(np.mean(cyan_core))
+            cyan_core_mask = np.zeros(side_y.shape, dtype=np.uint8)
+            cyan_core_mask[valid_side] = cyan_core.astype(np.uint8)
             num, _, stats, _ = cv2.connectedComponentsWithStats(
-                flare_mask, 8)
-            largest_area = 0
-            largest_width = 0
-            largest_height = 0
-            for label_idx in range(1, num):
-                area = int(stats[label_idx, cv2.CC_STAT_AREA])
-                comp_width = int(stats[label_idx, cv2.CC_STAT_WIDTH])
-                comp_height = int(stats[label_idx, cv2.CC_STAT_HEIGHT])
-                if area > largest_area:
-                    largest_area = area
-                    largest_width = comp_width
-                    largest_height = comp_height
-            face_flare_component_ratio = float(
-                largest_area / max(1, upper_y.size))
-            face_flare_span_ratio = float(largest_width / max(1, fw))
-            face_flare_height_ratio = float(largest_height / max(1, upper_y.shape[0]))
+                cyan_core_mask, 8)
+            largest_cyan_core = (
+                int(stats[1:, cv2.CC_STAT_AREA].max()) if num > 1 else 0)
+            side_cyan_core_component_ratio = float(
+                largest_cyan_core / max(1, np.count_nonzero(valid_side)))
+        else:
+            side_hot_ratio = 0.0
+            side_very_bright_ratio = 0.0
+            side_saturated_bright_ratio = 0.0
+            side_cyan_bright_ratio = 0.0
+            side_cyan_core_ratio = 0.0
+            side_cyan_core_component_ratio = 0.0
 
-        hot_mask = ((face_y > 235) & (face_hsv[:, :, 1] < 120)).astype(np.uint8)
-        hot_ratio = float(np.mean(hot_mask)) if hot_mask.size else 0.0
-        num, _, stats, _ = cv2.connectedComponentsWithStats(hot_mask, 8)
-        largest_hot = int(stats[1:, cv2.CC_STAT_AREA].max()) if num > 1 else 0
-        hot_component_ratio = float(largest_hot / max(1, face_y.size))
-
-        face_flare_affected = (
-            fw >= 430 and
-            face_mean < 140 and
-            face_std < 35 and
-            face_lap < 120 and
-            upper_lap < 50 and
-            face_flare_streak_ratio > 0.025 and
-            face_flare_component_ratio > 0.010 and
-            face_flare_span_ratio > 0.15
+        dark_face_bright_bg = (
+            (
+                face_mean < 60 and
+                contrast > 80 and
+                bg_very_bright_ratio > 0.095 and
+                face_lap < 80
+            ) or
+            (
+                face_mean < 70 and
+                contrast > 75 and
+                bg_very_bright_ratio > 0.085 and
+                bg_bright_ratio > 0.12 and
+                face_lap < 25
+            )
         )
-        hot_patch_detail_loss = (
-            fw >= 300 and
-            face_std < 40 and
-            face_lap < 65 and
-            upper_lap < 45 and
-            hot_ratio > 0.050 and
-            hot_component_ratio > 0.025
+        washed_face_glare = face_mean > 145 and face_lap < 60
+        overhead_source_glare = (
+            fw >= 280 and
+            bg_very_bright_ratio > 0.10 and
+            bg_bright_ratio > 0.18 and
+            (bg_hot_ratio > 0.12 or bg_hot_component_ratio > 0.08) and
+            bg_mean > 165 and
+            contrast > 65 and
+            face_mean < 115 and
+            face_lap < 30
         )
-        washed_face_glare = (
-            fw >= 430 and
-            20 <= face_lap < 70 and
-            face_mean > 150 and
-            face_std < 45 and
-            face_flare_streak_ratio > 0.035
+        side_source_core = (
+            side_hot_ratio > 0.012 or
+            side_very_bright_ratio > 0.025 or
+            side_saturated_bright_ratio > 0.035
         )
-        split_light_shadow_damage = (
-            fw >= 430 and
-            face_std < 35 and
-            face_lap < 95 and
-            face_p95 - face_p50 > 55 and
-            face_p99 > 205 and
-            face_flare_component_ratio > 0.008 and
-            face_flare_span_ratio > 0.12
+        side_source_glare = (
+            fw >= 280 and
+            face_mean >= 85 and
+            side_source_core and
+            (
+                (
+                    side_cyan_bright_ratio > 0.012 and
+                    side_cyan_core_ratio > 0.003 and
+                    side_cyan_core_component_ratio > 0.001 and
+                    face_lap < 130
+                ) or
+                (
+                    side_cyan_bright_ratio > 0.018 and
+                    side_cyan_core_ratio > 0.0015 and
+                    side_cyan_core_component_ratio > 0.0008 and
+                    face_lap < 55
+                )
+            )
         )
-        face_light_interference = bool(
-            face_flare_affected or
-            hot_patch_detail_loss or
-            washed_face_glare or
-            split_light_shadow_damage
+        side_source_clear_face_suppressed = (
+            side_source_glare and
+            contrast < 25 and
+            face_lap >= 90
+        )
+        if side_source_clear_face_suppressed:
+            side_source_glare = False
+        face_halo_glare = (
+            fw >= 280 and
+            100 <= face_mean <= 130 and
+            face_lap < 45 and
+            contrast > 25 and
+            side_cyan_bright_ratio > 0.006 and
+            side_cyan_core_component_ratio > 0.0015
         )
 
         return {
-            "is_backlight_glare": face_light_interference,
-            "is_face_light_interference": face_light_interference,
+            "is_backlight_glare": bool(dark_face_bright_bg or washed_face_glare or overhead_source_glare or side_source_glare or face_halo_glare),
             "face_mean_y": face_mean,
-            "face_std_y": face_std,
-            "face_p50_y": face_p50,
-            "face_p95_y": face_p95,
-            "face_p99_y": face_p99,
+            "background_mean_y": bg_mean,
+            "background_bright_ratio": bg_bright_ratio,
+            "background_very_bright_ratio": bg_very_bright_ratio,
+            "background_hot_ratio": bg_hot_ratio,
+            "background_hot_component_ratio": bg_hot_component_ratio,
+            "background_face_contrast": float(contrast),
             "face_laplacian": face_lap,
-            "upper_laplacian": upper_lap,
+            "side_hot_ratio": side_hot_ratio,
+            "side_very_bright_ratio": side_very_bright_ratio,
+            "side_saturated_bright_ratio": side_saturated_bright_ratio,
+            "side_cyan_bright_ratio": side_cyan_bright_ratio,
+            "side_cyan_core_ratio": side_cyan_core_ratio,
+            "side_cyan_core_component_ratio": side_cyan_core_component_ratio,
+            "side_source_core": bool(side_source_core),
+            "dark_face_bright_bg": bool(dark_face_bright_bg),
             "washed_face_glare": bool(washed_face_glare),
-            "face_flare_streak_ratio": face_flare_streak_ratio,
-            "face_flare_component_ratio": face_flare_component_ratio,
-            "face_flare_span_ratio": face_flare_span_ratio,
-            "face_flare_height_ratio": face_flare_height_ratio,
-            "face_flare_affected": bool(face_flare_affected),
-            "hot_ratio": hot_ratio,
-            "hot_component_ratio": hot_component_ratio,
-            "hot_patch_detail_loss": bool(hot_patch_detail_loss),
-            "split_light_shadow_damage": bool(split_light_shadow_damage),
+            "overhead_source_glare": bool(overhead_source_glare),
+            "side_source_glare": bool(side_source_glare),
+            "side_source_clear_face_suppressed": bool(side_source_clear_face_suppressed),
+            "face_halo_glare": bool(face_halo_glare),
         }
     except Exception as e:
-        LOGGER.error(f"Face light interference analysis failed: {e}")
+        LOGGER.error(f"Backlight glare analysis failed: {e}")
         return {"is_backlight_glare": False}
 
 
-def analyze_face_blur(frame, box, pose=None):
+def analyze_face_blur(frame, box):
     """Detect face blur with Laplacian plus Sobel energy, avoiding low-texture false positives."""
     try:
         h, w = frame.shape[:2]
@@ -3111,83 +1310,6 @@ def analyze_face_blur(frame, box, pose=None):
         sobel_y = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
         tenengrad = float(np.mean(sobel_x * sobel_x + sobel_y * sobel_y))
         face_w = x2 - x1
-
-        # Fixed-size inner-face metrics reduce site/face-width dependence. The
-        # crop avoids hair/background and measures the same scale for every site.
-        normalized_lap = 999.0
-        normalized_tenengrad = 99999.0
-        normalized_edge_density = 1.0
-        normalized_std_y = 0.0
-        normalized_hard_blur = False
-        vertical_smear_strength = 0.0
-        vertical_smear_width_ratio = 0.0
-        vertical_smear_edge_density = 1.0
-        try:
-            fh, fw_face = face.shape[:2]
-            ix1 = int(fw_face * 0.12)
-            ix2 = int(fw_face * 0.88)
-            iy1 = int(fh * 0.18)
-            iy2 = int(fh * 0.82)
-            inner_face = face[iy1:iy2, ix1:ix2]
-            if inner_face.size > 0:
-                norm_gray = cv2.cvtColor(
-                    cv2.resize(inner_face, (224, 224), interpolation=cv2.INTER_AREA),
-                    cv2.COLOR_BGR2GRAY,
-                )
-                normalized_lap = float(cv2.Laplacian(norm_gray, cv2.CV_64F).var())
-                norm_sobel_x = cv2.Sobel(norm_gray, cv2.CV_64F, 1, 0, ksize=3)
-                norm_sobel_y = cv2.Sobel(norm_gray, cv2.CV_64F, 0, 1, ksize=3)
-                normalized_tenengrad = float(np.mean(norm_sobel_x * norm_sobel_x + norm_sobel_y * norm_sobel_y))
-                normalized_edge_density = float(np.mean(cv2.Canny(norm_gray, 45, 110) > 0))
-                normalized_std_y = float(norm_gray.std())
-                normalized_mean_y = float(norm_gray.mean())
-                
-                # [2026-06-16 Fix] Relax blur threshold in low light to tolerate denoising
-                lap_thresh = 8.0 if normalized_mean_y < 105.0 else 12.0
-                edge_thresh = 0.004 if normalized_mean_y < 105.0 else 0.008
-                
-                normalized_hard_blur = (
-                    normalized_lap < lap_thresh and
-                    normalized_tenengrad < 550.0 and
-                    normalized_edge_density < edge_thresh
-                )
-                smear_region = norm_gray[int(224 * 0.10):int(224 * 0.88), :]
-                if smear_region.size > 0:
-                    col_mean = np.mean(smear_region, axis=0).astype(np.float32)
-                    kernel = np.ones(13, dtype=np.float32) / 13.0
-                    col_smooth = np.convolve(col_mean, kernel, mode="same")
-                    baseline = float(np.median(col_smooth))
-                    spread = float(np.std(col_smooth))
-                    threshold = baseline + max(7.0, spread * 0.75)
-                    bright_cols = col_smooth > threshold
-                    if np.any(bright_cols):
-                        runs = []
-                        start = None
-                        for idx, is_bright in enumerate(bright_cols):
-                            if is_bright and start is None:
-                                start = idx
-                            elif not is_bright and start is not None:
-                                runs.append((start, idx))
-                                start = None
-                        if start is not None:
-                            runs.append((start, len(bright_cols)))
-                        run = max(runs, key=lambda item: item[1] - item[0])
-                        run_w = max(1, run[1] - run[0])
-                        vertical_smear_width_ratio = float(run_w / len(bright_cols))
-                        vertical_smear_strength = float(np.max(col_smooth) - baseline)
-                        streak = smear_region[:, run[0]:run[1]]
-                        if streak.size > 0:
-                            vertical_smear_edge_density = float(
-                                np.mean(cv2.Canny(streak, 45, 110) > 0))
-        except Exception:
-            normalized_hard_blur = False
-
-        pose_yaw = 0.0
-        try:
-            if pose is not None and len(pose) >= 2:
-                pose_yaw = abs(float(pose[1]))
-        except Exception:
-            pose_yaw = 0.0
 
         y_channel = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)[:, :, 0]
         fw = max(1, x2 - x1)
@@ -3208,51 +1330,8 @@ def analyze_face_blur(frame, box, pose=None):
             340 <= face_w < 390 and
             lap < 18 and
             tenengrad < 700 and
-            bright_ratio < 0.08 and # [2026-06-09 Fix v5] Relax from 0.04 to catch W340 blur
-            very_bright_ratio < 0.04
-        )
-        low_light_small_face_blur = (
-            340 <= face_w < 390 and
-            18 <= lap < 30 and
-            tenengrad < 550 and
             bright_ratio < 0.04 and
             very_bright_ratio < 0.02
-        )
-        low_light_tiny_face_blur = (
-            300 <= face_w < 340 and
-            28 <= lap < 42 and
-            tenengrad < 650 and
-            bright_ratio < 0.06 and
-            very_bright_ratio < 0.02
-        )
-        bright_tiny_face_low_texture_blur = (
-            300 <= face_w < 340 and
-            lap < 18 and
-            tenengrad < 560 and
-            bright_ratio > 0.18 and
-            very_bright_ratio < 0.04
-        )
-        bright_small_face_low_texture_blur = (
-            330 <= face_w < 390 and
-            lap < 28 and
-            tenengrad < 480 and
-            bright_ratio > 0.08 and
-            very_bright_ratio < 0.04
-        )
-        frontal_bright_low_texture_blur = (
-            430 <= face_w < 490 and
-            pose_yaw < 18.0 and
-            lap < 12 and
-            tenengrad < 540 and
-            bright_ratio > 0.12 and
-            very_bright_ratio < 0.05
-        )
-        bright_low_texture_blur = (
-            430 <= face_w < 490 and
-            lap < 26 and
-            tenengrad < 650 and
-            bright_ratio > 0.27 and
-            very_bright_ratio < 0.05
         )
         visible_low_texture_blur = (
             (
@@ -3270,305 +1349,21 @@ def analyze_face_blur(frame, box, pose=None):
                 very_bright_ratio < 0.005
             )
         )
-        large_borderline_soft_blur = (
-            face_w >= 600 and
-            bright_ratio > 0.25 and
-            lap < 8.0 and
-            tenengrad < 450.0 and
-            normalized_lap < 12.0 and
-            normalized_tenengrad < 650.0 and
-            normalized_edge_density < 0.010
-        )
-        normalized_low_texture_blur = (
-            normalized_lap < 13.0 and
-            normalized_tenengrad < 820.0 and
-            normalized_edge_density < 0.018
-        )
-        normalized_motion_blur = (
-            normalized_lap < 14.0 and
-            normalized_tenengrad < 500.0 and
-            normalized_edge_density < 0.006
-        )
-        medium_face_low_texture_blur = (
-            400 <= face_w < 430 and
-            lap < 28 and
-            tenengrad < 700 and
-            bright_ratio < 0.05 and
-            very_bright_ratio < 0.02
-        )
         glare_smear_blur = face_w < 400 and lap < 50 and tenengrad > 1500 and very_bright_ratio > 0.15
         blur_small_face_glare = face_w < 340 and lap < 130 and tenengrad < 1400 and very_bright_ratio > 0.20
-        side_motion_blur = (
-            400 <= face_w < 500 and
-            pose_yaw > 25.0 and
-            lap < 30 and
-            tenengrad < 450
-        )
-        medium_dark_soft_blur = (
-            430 <= face_w < 490 and
-            lap < 16 and
-            tenengrad < 900 and
-            bright_ratio < 0.18 and
-            very_bright_ratio < 0.08
-        )
-        medium_vertical_motion_blur = (
-            400 <= face_w < 470 and
-            pose_yaw < 16.0 and
-            lap < 24.0 and
-            tenengrad < 1300.0 and
-            normalized_lap < 26.0 and
-            normalized_tenengrad < 1900.0 and
-            normalized_edge_density < 0.032 and
-            normalized_std_y > 30.0 and
-            0.10 <= vertical_smear_width_ratio <= 0.25 and
-            vertical_smear_strength >= 35.0 and
-            vertical_smear_edge_density < 0.026
-        )
-        large_motion_smear_blur = (
-            490 <= face_w < 540 and
-            60 <= lap < 85 and
-            tenengrad < 2300 and
-            pose_yaw > 12.0 and
-            bright_ratio > 0.04 and
-            bright_ratio < 0.10 and
-            very_bright_ratio < 0.06
-        )
-        large_low_detail_blur = (
-            face_w >= 540 and
-            25 <= lap < 35 and
-            1100 < tenengrad < 1800 and
-            bright_ratio < 0.10 and
-            very_bright_ratio < 0.06 and
-            float(gray.mean()) >= 105.0 # [2026-06-16 Fix] Do not trigger low detail blur in dark/denoised images
-        )
-        large_soft_motion_blur = (
-            490 <= face_w < 540 and
-            pose_yaw < 18.0 and
-            45 <= lap < 70 and
-            tenengrad < 1900 and
-            bright_ratio < 0.12 and
-            very_bright_ratio < 0.07
-        )
-        large_frontal_low_texture_blur = (
-            490 <= face_w < 540 and
-            pose_yaw < 18.0 and
-            lap < 23 and
-            tenengrad < 430
-        )
-        normalized_detail_soft_blur = (
-            face_w >= 400 and
-            pose_yaw < 14.0 and
-            28.0 <= lap < 30.0 and
-            normalized_lap < 36.0 and
-            normalized_tenengrad < 3200.0 and
-            normalized_edge_density < 0.048 and
-            normalized_std_y < 42.0
-        )
-        normalized_low_detail_soft_blur = (
-            face_w >= 400 and
-            pose_yaw < 14.0 and
-            18.0 <= lap < 28.0 and
-            normalized_lap < 16.0 and
-            normalized_tenengrad < 1700.0 and
-            normalized_edge_density < 0.018 and
-            normalized_std_y < 42.0
-        )
-        normalized_detail_blur_reject = (
-            pose_yaw < 18.0 and
-            normalized_std_y < 42.0 and
-            (
-                normalized_detail_soft_blur or
-                normalized_low_detail_soft_blur
-            )
-        )
-        dark_low_texture_blur = (
-            lap < 25 and
-            tenengrad < 500 and # [2026-06-10 Fix] Strict tenengrad to separate clear large faces (ten=535) from blurry (ten=493)
-            bright_ratio < 0.08 and
-            very_bright_ratio < 0.02
-        )
-        huge_face_low_texture_blur = (
-            face_w >= 540 and
-            lap < 11.5 and # [2026-06-10 Fix] Relax to 11.5 to spare clear massive faces
-            tenengrad < 400 and
-            bright_ratio < 0.15 # [2026-06-10 Fix] Revert to 0.15 to avoid catching reflective vests
-        )
-
-        # [2026-06-10] Rain droplet blur: water droplets on lens cover distort/occlude
-        # facial features. Global Laplacian may be normal or even high (droplet edges
-        # create contrast), but eye-region texture is severely degraded and many
-        # scattered small bright blobs appear from droplet reflections.
-        rain_droplet_blur = False
-        rain_eye_lap = 0.0
-        rain_eye_ten = 0.0
-        rain_blob_count = 0
-        if face_w >= 450:
-            face_roi_h = face.shape[0]
-            face_gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
-            eye_y1_r = int(face_roi_h * 0.2)
-            eye_y2_r = int(face_roi_h * 0.45)
-            eye_region = face_gray[eye_y1_r:eye_y2_r, :]
-            if eye_region.size > 0:
-                rain_eye_lap = float(cv2.Laplacian(eye_region, cv2.CV_64F).var())
-                sobel_ex = cv2.Sobel(eye_region, cv2.CV_64F, 1, 0, ksize=3)
-                sobel_ey = cv2.Sobel(eye_region, cv2.CV_64F, 0, 1, ksize=3)
-                rain_eye_ten = float(np.mean(sobel_ex ** 2 + sobel_ey ** 2))
-
-                bright_mask_r = (face_gray > 180).astype(np.uint8)
-                num_labels_r, _, blob_stats_r, _ = cv2.connectedComponentsWithStats(bright_mask_r, 8)
-                rain_blob_count = sum(
-                    1 for i in range(1, num_labels_r)
-                    if 5 < blob_stats_r[i, cv2.CC_STAT_AREA] < 200
-                )
-
-                rain_droplet_blur = (
-                    rain_blob_count >= 40 and
-                    rain_eye_ten < 300
-                ) or (
-                    rain_blob_count >= 30 and
-                    rain_eye_ten < 250
-                ) or (
-                    rain_blob_count >= 35 and # [2026-06-10 Fix] 20->35: prevent slight texture/sweat/glasses from triggering
-                    rain_eye_ten < 350 and
-                    face_w >= 500
-                )
-        feature_low_texture_quality_risk = (
-            face_w >= 430 and
-            pose_yaw < 18.0 and
-            (
-                (
-                    lap < 30 and
-                    tenengrad < 1000 and
-                    rain_eye_lap < 15 and
-                    rain_eye_ten < 1000 and
-                    bright_ratio < 0.18 and
-                    very_bright_ratio < 0.08
-                ) or (
-                    lap < 48 and
-                    tenengrad < 950 and
-                    rain_eye_lap < 12 and
-                    rain_eye_ten < 700 and
-                    bright_ratio < 0.16 and
-                    very_bright_ratio < 0.07
-                )
-            )
-        )
-        wet_lens_low_texture_quality_risk = (
-            face_w >= 430 and
-            pose_yaw < 18.0 and
-            lap < 48 and
-            tenengrad < 1100 and
-            rain_eye_lap < 14 and
-            rain_eye_ten < 950 and
-            0.07 <= bright_ratio < 0.18 and
-            very_bright_ratio < 0.08
-        )
-        wet_lens_low_detail_occlusion = (
-            face_w >= 540 and
-            pose_yaw < 18.0 and
-            lap < 26.0 and
-            tenengrad < 850.0 and
-            normalized_edge_density < 0.020 and
-            rain_eye_lap < 9.5 and
-            rain_eye_ten < 260.0
-        )
-        wet_lens_vertical_smear_occlusion = (
-            face_w >= 430 and
-            pose_yaw < 18.0 and
-            (feature_low_texture_quality_risk or wet_lens_low_texture_quality_risk) and
-            lap < 36.0 and
-            tenengrad < 1150.0 and
-            rain_eye_lap < 12.0 and
-            rain_eye_ten < 520.0 and
-            0.035 <= vertical_smear_width_ratio <= 0.22 and
-            vertical_smear_strength >= 10.0 and
-            vertical_smear_edge_density < 0.040
-        )
-        face_detail_occlusion = wet_lens_low_detail_occlusion
-
-        hard_blur_reject = (
-            normalized_hard_blur or
-            normalized_low_texture_blur or
-            normalized_motion_blur or
-            large_borderline_soft_blur or
-            severe_low_texture_blur or
-            mid_low_texture_blur or
-            low_light_small_face_blur or
-            low_light_tiny_face_blur or
-            bright_tiny_face_low_texture_blur or
-            bright_small_face_low_texture_blur or
-            frontal_bright_low_texture_blur or
-            bright_low_texture_blur or
-            visible_low_texture_blur or
-            medium_face_low_texture_blur or
-            glare_smear_blur or
-            blur_small_face_glare or
-            side_motion_blur or
-            medium_dark_soft_blur or
-            medium_vertical_motion_blur or
-            large_motion_smear_blur or
-            large_low_detail_blur or
-            large_soft_motion_blur or
-            large_frontal_low_texture_blur or
-            normalized_detail_blur_reject or
-            huge_face_low_texture_blur or
-            dark_low_texture_blur or
-            face_detail_occlusion
-            # rain_droplet_blur or
-            # wet_lens_vertical_smear_occlusion
-        )
 
         return {
-            "is_blur": bool(hard_blur_reject),
+            "is_blur": bool(severe_low_texture_blur or mid_low_texture_blur or visible_low_texture_blur or glare_smear_blur or blur_small_face_glare),
             "laplacian": lap,
             "tenengrad": tenengrad,
-            "normalized_laplacian": normalized_lap,
-            "normalized_tenengrad": normalized_tenengrad,
-            "normalized_edge_density": normalized_edge_density,
-            "normalized_std_y": normalized_std_y,
-            "pose_yaw_abs": pose_yaw,
             "background_bright_ratio": bright_ratio,
             "background_very_bright_ratio": very_bright_ratio,
-            "normalized_hard_blur": bool(normalized_hard_blur),
-            "normalized_low_texture_blur": bool(normalized_low_texture_blur),
-            "normalized_motion_blur": bool(normalized_motion_blur),
-            "large_borderline_soft_blur": bool(large_borderline_soft_blur),
             "blur_mid_face": bool(severe_low_texture_blur or glare_smear_blur),
             "severe_low_texture_blur": bool(severe_low_texture_blur),
             "mid_low_texture_blur": bool(mid_low_texture_blur),
-            "low_light_small_face_blur": bool(low_light_small_face_blur),
-            "low_light_tiny_face_blur": bool(low_light_tiny_face_blur),
-            "bright_tiny_face_low_texture_blur": bool(bright_tiny_face_low_texture_blur),
-            "bright_small_face_low_texture_blur": bool(bright_small_face_low_texture_blur),
-            "frontal_bright_low_texture_blur": bool(frontal_bright_low_texture_blur),
-            "bright_low_texture_blur": bool(bright_low_texture_blur),
             "visible_low_texture_blur": bool(visible_low_texture_blur),
-            "medium_face_low_texture_blur": bool(medium_face_low_texture_blur),
             "glare_smear_blur": bool(glare_smear_blur),
             "blur_small_face_glare": bool(blur_small_face_glare),
-            "side_motion_blur": bool(side_motion_blur),
-            "medium_dark_soft_blur": bool(medium_dark_soft_blur),
-            "medium_vertical_motion_blur": bool(medium_vertical_motion_blur),
-            "large_motion_smear_blur": bool(large_motion_smear_blur),
-            "large_low_detail_blur": bool(large_low_detail_blur),
-            "large_soft_motion_blur": bool(large_soft_motion_blur),
-            "large_frontal_low_texture_blur": bool(large_frontal_low_texture_blur),
-            "normalized_detail_soft_blur": bool(normalized_detail_soft_blur),
-            "normalized_low_detail_soft_blur": bool(normalized_low_detail_soft_blur),
-            "normalized_detail_blur_reject": bool(normalized_detail_blur_reject),
-            "huge_face_low_texture_blur": bool(huge_face_low_texture_blur),
-            "rain_droplet_blur": bool(rain_droplet_blur),
-            "face_detail_occlusion": bool(face_detail_occlusion),
-            "wet_lens_low_detail_occlusion": bool(wet_lens_low_detail_occlusion),
-            "wet_lens_vertical_smear_occlusion": bool(wet_lens_vertical_smear_occlusion),
-            "feature_low_texture_quality_risk": bool(feature_low_texture_quality_risk),
-            "wet_lens_low_texture_quality_risk": bool(wet_lens_low_texture_quality_risk),
-            "rain_eye_laplacian": rain_eye_lap,
-            "rain_eye_tenengrad": rain_eye_ten,
-            "rain_blob_count": rain_blob_count,
-            "vertical_smear_strength": vertical_smear_strength,
-            "vertical_smear_width_ratio": vertical_smear_width_ratio,
-            "vertical_smear_edge_density": vertical_smear_edge_density,
         }
     except Exception as e:
         LOGGER.error(f"Face blur analysis failed: {e}")

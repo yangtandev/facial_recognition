@@ -1,3 +1,8 @@
+import os
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/yolo_config")
+
 from init.ann_index import AnnIndex
 from typing import List, Dict, Any
 from dataclasses import dataclass
@@ -6,6 +11,7 @@ from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import QLibraryInfo, QTimer, QSocketNotifier
 from init.function import *
+from init.hazard_notice import HazardNoticeState
 from init.model import Detector, Comparison
 import init.model  # [2026-02-06 Fix] Import module for config syncing
 from init.camera import VideoCapture
@@ -17,7 +23,7 @@ from ui import styles
 from ui.user_show import MainWindow
 from init.log import LOGGER
 from PVMS_Library import config
-from ultralytics import YOLOv10
+from ultralytics import YOLO
 from tqdm import tqdm
 import requests
 import numpy as np
@@ -29,7 +35,6 @@ import time
 import threading
 import queue
 import json
-import os
 import subprocess
 import socket
 import shutil
@@ -40,10 +45,14 @@ import sys
 import termios
 import warnings
 import signal
+import uuid
+from ota.health import Health
+from ota.core import sync_directory
 warnings.filterwarnings("ignore", category=UserWarning,
                         module="google.protobuf")
 
 main_path = os.path.dirname(__file__)
+APP_HEALTH = Health()
 
 
 def check_empty_string_in_dict(data):
@@ -61,6 +70,7 @@ os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = QLibraryInfo.location(
 font_path = os.path.join(os.path.dirname(
     __file__), "other/NotoSansTC-VariableFont_wght.ttf")
 CAMERA = {0: "inCamera", 1: "outCamera"}
+POTENTIAL_MISS_RATIO = 0.8
 HINT_VOICE_TEXTS = {
     "hint_closer": "請靠近鏡頭",
     "hint_move_back": "請稍微後退",
@@ -73,10 +83,8 @@ HINT_VOICE_TEXTS = {
     "hint_backlight": "請遮擋背後光源",
     "hint_occlusion": "請對準鏡頭",
     "hint_unrecognized": "無法識別",
-    "hint_eye_occluded": "眼部遮擋",
-    "hint_nose_occluded": "鼻子被遮擋",
-    "hint_mouth_occluded": "嘴巴被遮擋",
-    "hint_nose_mouth_occluded": "口鼻被遮擋",
+    "qr_fail": "驗證失敗",
+    "qr_error": "連線失敗",
 }
 
 
@@ -116,11 +124,12 @@ class CameraSystem:
             f"CameraSystem init: frame_num={self.frame_num}, ip={ip}, n={n}, single_cam={self.n_camera}")
         if frame_num == 1 and n < 2:
             return
-        self.win = MainWindow(self.updata_screen, frame_num)
+        self.win = MainWindow(self.updata_screen, frame_num,
+                              hazard_notice=system.state.hazard_notices[frame_num])
         self.img1_size = (self.win.img1.width(), self.win.img1.height())
         self.img2_size = (self.win.img2.width(), self.win.img2.height())
-        if n == 1:
-            self.win.setWindowTitle(f"進出視窗")
+        self._last_window_title = None
+        self._sync_window_title(force=True)
         self.win.closeEvent = self.terminate
         if self.frame_num == 0 and CONFIG["Clothes_show"]:
             self.win.img3.setPixmap(QPixmap(f'{main_path}/other/helmet_R.png'))
@@ -135,58 +144,54 @@ class CameraSystem:
     def _is_entry_active(self):
         """
         判斷當前鏡頭是否處於「入口」模式。
-        - 雙鏡頭模式：frame_num == 0 為入口。
-        - 單鏡頭模式：需檢查排程。若排程啟用且在入口時段，則為入口；否則為出口。
+        - 排程啟用：所有鏡頭依同一排程切換方向。
+        - 排程未啟用：雙鏡頭 frame_num == 0 為入口；單鏡頭預設入口。
         """
-        # 1. 雙鏡頭模式 (n_camera 為 False，代表有兩個鏡頭實例)
-        # 注意: self.n_camera 在 __init__ 中定義為 n < 2，這變數命名有點反直覺
-        # n < 2 (True) -> 單鏡頭
-        # n >= 2 (False) -> 雙鏡頭
+        schedule_conf = CONFIG.get("Schedule", {})
+        if schedule_conf.get("enabled", False):
+            try:
+                result = is_schedule_entry_active(schedule_conf)
+                return True if result is None else result
+            except Exception as e:
+                LOGGER.error(f"Schedule display logic error: {e}")
+                return True
+
         if not self.n_camera:
             return self.frame_num == 0
 
-        # 2. 單鏡頭模式 (self.n_camera == True)
-        schedule_conf = CONFIG.get("Schedule", {})
-        if not schedule_conf.get("enabled", False):
-            # 若無排程，單鏡頭預設為入口 (或者根據 check_time 狀態自動切換，但衣著檢查通常只在入口)
-            # 根據 function.py 的邏輯，如果沒排程，單鏡頭是自動切換。
-            # 但為了安全起見，衣著檢查應從嚴：預設檢查 (視為入口)，除非明確知道是出口。
-            return True
+        return True
 
-        # 3. 檢查排程
-        try:
-            now_time = datetime.datetime.now().time()
-            periods = schedule_conf.get("in_periods", [])
-            if not periods:
-                start_str = schedule_conf.get("in_start", "06:00")
-                end_str = schedule_conf.get("in_end", "17:00")
-                periods = [{"start": start_str, "end": end_str}]
+    def _window_title_for_current_direction(self):
+        schedule_enabled = CONFIG.get("Schedule", {}).get("enabled", False)
+        if self.n_camera and not schedule_enabled:
+            return "進出視窗"
+        return "進入視窗" if self._is_entry_active() else "離開視窗"
 
-            for period in periods:
-                s_str = period.get("start", "00:00")
-                e_str = period.get("end", "00:00")
-                s_str = s_str if s_str.count(':') == 2 else s_str + ':00'
-                e_str = e_str if e_str.count(':') == 2 else e_str + ':00'
-                start_time = datetime.datetime.strptime(s_str, "%H:%M:%S").time()
-                end_time = datetime.datetime.strptime(e_str, "%H:%M:%S").time()
-                if start_time <= end_time:
-                    if start_time <= now_time <= end_time:
-                        return True
-                else:
-                    if start_time <= now_time or now_time <= end_time:
-                        return True
-
-            return False  # 不在入口時段 -> 出口
-        except:
-            return True  # 發生錯誤，從嚴認定
+    def _sync_window_title(self, force=False):
+        if not hasattr(self, "win"):
+            return
+        title = self._window_title_for_current_direction()
+        if force or title != self._last_window_title:
+            self._last_window_title = title
+            if force:
+                self.win.setWindowTitle(title)
+            elif hasattr(self.win, "my_thread"):
+                self.win.my_thread.signal_update_title.emit(title)
+            else:
+                self.win.setWindowTitle(title)
 
     def main_camera(self):
         frame_count = 0
         while not self.stop_threads:
+            if getattr(self.system, "health", None) is not None:
+                self.system.health.pulse(f"capture:{self.frame_num}")
             original_frame = self.camera.read()
             if original_frame is None or original_frame.size == 0:
                 time.sleep(0.01)
                 continue
+
+            if getattr(self.system, "health", None) is not None:
+                self.system.health.pulse(f"frame:{self.frame_num}")
 
             # 更新 AI 與存檔用的原圖
             self.system.state.frame[self.frame_num] = original_frame
@@ -222,24 +227,14 @@ class CameraSystem:
                 text_y = y1 - int(55*scale) if y1 - \
                     int(55*scale) > 10 else y2 + 10
 
-                # [2026-02-10 UX] Global Visibility Rule
-                # If Clothes Detection is ON: Strict 100% threshold (User Request)
-                # If Clothes Detection is OFF: Standard 80% threshold (Allow "Please come closer" hint)
+                # Show distance hints from the potential-miss threshold.
                 current_width = (x2 - x1) / scale
                 target_min = self.system.state.min_face[self.frame_num]
-
-                # [2026-03-06 Revert] Require 100% distance to show UI when clothes check is active
-                is_entry = self._is_entry_active()
-                clothes_active = is_entry and (CONFIG.get(
-                    "Clothes_show", False) or CONFIG.get("Clothes_detection", False))
-                vis_ratio = 1.0 if clothes_active else 0.8
+                vis_ratio = POTENTIAL_MISS_RATIO
 
                 # [2026-04-30 Fix] 預先定義 passed_gate 避免 UnboundLocalError
-                need_check_clothes = self.frame_num == 0 and (CONFIG.get("Clothes_detection", False) or CONFIG.get("Clothes_show", False))
-                is_clothes_pass = bool(
-                    getattr(self.system.state, "clothes_gate_pass", False) and
-                    time.time() - getattr(self.system.state, "clothes_gate_time", 0.0) <= 0.5
-                )
+                need_check_clothes = self.frame_num == 0 and self._is_entry_active() and CONFIG.get("Clothes_detection", False)
+                is_clothes_pass = clothes_gate_is_fresh(self.system)
                 passed_gate = (not need_check_clothes) or is_clothes_pass
 
                 if current_width >= (target_min * vis_ratio):
@@ -328,8 +323,9 @@ class CameraSystem:
                         else:
                             # [2026-02-03 Fix] 衣著檢查未通過的回饋
                             # 1. 語音提示
-                            self.system.speaker.say(
-                                CONFIG["say"]["clothes"], "hint_clothes", priority=2)
+                            text, filename = prefixed_hint_voice(
+                                CONFIG["say"]["clothes"], "hint_clothes", self.frame_num, CONFIG)
+                            self.system.speaker.say(text, filename, priority=2)
                             # 2. 畫面提示 (這裡設定僅供下次循環參考，即時繪圖已在上方處理)
                             self.system.state.hint_text[self.frame_num] = "請正確著裝"
 
@@ -400,6 +396,9 @@ class CameraSystem:
         time.sleep(0.5)
         self.win.my_thread.signal_update_img.connect(self.win.update_img)
         self.win.my_thread.signal_update_hint.connect(self.win.update_hint)
+        self.win.my_thread.signal_update_title.connect(self.win.setWindowTitle)
+        self._last_window_title = None
+        self._sync_window_title()
         if self.clothes_de:
             self.win.my_thread.signal_update_bgcolor.connect(
                 self.win.update_bgcolor)
@@ -411,6 +410,7 @@ class CameraSystem:
                 time.sleep(0.2)
                 continue
             try:
+                self._sync_window_title()
                 self.win.my_thread.signal_update_img.emit(
                     self.win.img1, self.show_main())
                 self.win.my_thread.signal_update_img.emit(
@@ -461,11 +461,8 @@ class CameraSystem:
 
         # [2026-02-03 Fix] 入口衣著不合格時，強制隱藏大頭貼
         # 修正：改用 _is_entry_active() 以支援單鏡頭排程切換
-        need_check_clothes = self.frame_num == 0 and (CONFIG.get("Clothes_detection", False) or CONFIG.get("Clothes_show", False))
-        is_clothes_pass = bool(
-            getattr(self.system.state, "clothes_gate_pass", False) and
-            time.time() - getattr(self.system.state, "clothes_gate_time", 0.0) <= 0.5
-        )
+        need_check_clothes = self.frame_num == 0 and self._is_entry_active() and CONFIG.get("Clothes_detection", False)
+        is_clothes_pass = clothes_gate_is_fresh(self.system)
         if need_check_clothes and not is_clothes_pass:
             # 若為辨識成功狀態但沒穿衣服，暫時視為 None 以隱藏照片
             # 但若原本就是 VISITOR 或 None，則保持原樣 (交給下方邏輯處理)
@@ -498,17 +495,13 @@ class CameraSystem:
         return QPixmap(f'{main_path}/other/{h}'), QPixmap(f'{main_path}/other/{v}')
 
     def show_hint(self):
-        # [2026-02-10 UX] Global Visibility Rule for Side Panel
-        # Clothes ON: Strict 100%, Clothes OFF: 80% (Standard)
+        # Show side-panel hints from the potential-miss threshold.
         box = self.system.state.max_box[self.frame_num]
 
         if box is not None:
             w = box[2] - box[0]
             target_min = self.system.state.min_face[self.frame_num]
-            is_entry = self._is_entry_active()
-            clothes_active = is_entry and (CONFIG.get(
-                "Clothes_show", False) or CONFIG.get("Clothes_detection", False))
-            vis_ratio = 1.0 if clothes_active else 0.8
+            vis_ratio = POTENTIAL_MISS_RATIO
 
             if w < (target_min * vis_ratio):
                 return 'background-color: transparent;', ""
@@ -527,11 +520,8 @@ class CameraSystem:
         # [2026-02-03 Fix] 顯示邏輯：若被衣著檢查攔截，UI 提示也應改為 "請正確著裝"
         # 修正：只有在 "偵測到人" (current_class != None) 時才檢查衣著並攔截
         # 修正 (User Feedback): 左側欄位空間不足，"請正確著裝" 會被切掉。改回顯示 "辨識中" 即可 (主畫面已有提示)。
-        need_check_clothes = self.frame_num == 0 and (CONFIG.get("Clothes_detection", False) or CONFIG.get("Clothes_show", False))
-        is_clothes_pass = bool(
-            getattr(self.system.state, "clothes_gate_pass", False) and
-            time.time() - getattr(self.system.state, "clothes_gate_time", 0.0) <= 0.5
-        )
+        need_check_clothes = self.frame_num == 0 and self._is_entry_active() and CONFIG.get("Clothes_detection", False)
+        is_clothes_pass = clothes_gate_is_fresh(self.system)
 
         if current_class == "__VISITOR__":
             return 'color: rgb(0, 0, 255); background-color: rgb(255, 255, 255); font: 24pt "微軟正黑體";', "訪客"
@@ -655,12 +645,19 @@ with open(os.path.join(os.path.dirname(__file__), "config.json"), "r", encoding=
     CONFIG = json.load(f)
 if not check_empty_string_in_dict(CONFIG):
     os._exit(0)
-API = config.API(str(CONFIG["Server"]["API_url"]),
-                 int(CONFIG["Server"]["location_ID"]))
+
+
+def build_api_client(config_data):
+    server = config_data["Server"]
+    return config.API(str(server["API_url"]), int(server["location_ID"]))
+
+
+API = build_api_client(CONFIG)
 
 
 @dataclass
 class GlobalState:
+    hazard_notices: List[Any] = None
     max_box: List[Any] = None
     same_people: List[float] = None
     same_zscore: List[float] = None
@@ -701,8 +698,11 @@ class GlobalState:
 
 class FaceRecognitionSystem:
     def __init__(self):
+        self.health = APP_HEALTH
+        self.health.set(config=True)
         self.n_camera = 2
         self.state = GlobalState()
+        self.state.hazard_notices = [HazardNoticeState(CONFIG) for _ in range(self.n_camera)]
         self.state.max_box = [None] * self.n_camera
         self.state.same_people = [0.0] * self.n_camera
         self.state.same_zscore = [0.0] * self.n_camera
@@ -741,6 +741,8 @@ class FaceRecognitionSystem:
         # [2026-02-09 Fix] 使用動態載入方法，支援熱更新
         if CONFIG.get("Clothes_show", False) or CONFIG.get("Clothes_detection", False):
             self.load_clothes_model()
+        self.health.set(models=not (CONFIG.get("Clothes_show", False) or CONFIG.get("Clothes_detection", False))
+                        or getattr(self, "model_clothes", None) is not None)
 
         self.speaker = Say_()
         self.local_media_path = os.path.join(
@@ -749,6 +751,7 @@ class FaceRecognitionSystem:
         for d in ["descriptors", "pic_bak"]:
             os.makedirs(os.path.join(self.local_media_path, d), exist_ok=True)
         self.update_lock = threading.Lock()
+        self._face_sync_requested = threading.Event()
 
         # [2026-01-13 Perf] Thread pool for non-blocking I/O (e.g., image saving)
         self.io_pool = ThreadPoolExecutor(max_workers=2)
@@ -766,25 +769,23 @@ class FaceRecognitionSystem:
 
     def load_clothes_model(self):
         """
-        Dynamically load the YOLOv10 clothes detection model.
+        Dynamically load the YOLO clothes detection model.
         Safe to call multiple times (idempotent).
         """
         if hasattr(self, 'model_clothes') and self.model_clothes is not None:
             return
 
         try:
-            LOGGER.info("正在載入衣著辨識模型 (YOLOv10 OpenVINO)...")
+            LOGGER.info("正在載入衣著辨識模型 (YOLO)...")
             models_dir = Path(f'{os.path.dirname(__file__)}/models')
-            model_name = 'best_cloth2'
-            int8_model_det_path = models_dir/'int8' / \
-                f'{model_name}_openvino_model/{model_name}.xml'
+            model_name = CONFIG.get("Clothes_model", "leeyunjai_ppe-11s.pt")
+            model_path = models_dir / model_name
 
-            if not int8_model_det_path.exists():
-                LOGGER.error(f"模型檔案不存在: {int8_model_det_path}")
+            if not model_path.exists():
+                LOGGER.error(f"模型檔案不存在: {model_path}")
                 return
 
-            self.model_clothes = YOLOv10(
-                int8_model_det_path.parent, task='detect')
+            self.model_clothes = YOLO(model_path, task='detect')
             LOGGER.info("衣著辨識模型載入成功。")
 
         except Exception as e:
@@ -812,7 +813,11 @@ class FaceRecognitionSystem:
             LOGGER.warning(f"API unavailable, skipping today log refresh: {e}")
             return False
 
-    def _rebuild_assets(self):
+    def _rebuild_assets(self, force_voice=False):
+        with self.update_lock:
+            return self._rebuild_assets_locked(force_voice)
+
+    def _rebuild_assets_locked(self, force_voice=False):
         """[2026-04-24 Offline Resilience] Non-blocking, offline-safe asset rebuild.
         Skips rsync if no network. Uses incremental voice rebuild (no rmtree).
         Falls back to existing local data when offline."""
@@ -832,11 +837,9 @@ class FaceRecognitionSystem:
             LOGGER.warning("No network detected, skipping server sync. Using local data.")
 
         # 1. Voice (IO Bound) - Incremental rebuild (never delete existing files)
-        self._incremental_voice_rebuild()
+        self._incremental_voice_rebuild(force=force_voice)
 
         # 2. Descriptors (CPU Bound) - Run SECOND
-        if os.path.exists(dp):
-            shutil.rmtree(dp)
         os.makedirs(dp, exist_ok=True)
 
         if os.path.isdir(pb):
@@ -845,26 +848,8 @@ class FaceRecognitionSystem:
             if pic_files:
                 LOGGER.info(
                     f"Stage 2/2: Rebuilding descriptors for {len(pic_files)} images...")
-                # [2026-01-24 Fix] 改用 MediaPipe，與辨識端保持一致
-                from init.mediapipe_handler import MediaPipeHandler
-                mp_handler = MediaPipeHandler(
-                    static_image_mode=True, max_num_faces=1)
-                try:
-                    for f in tqdm(pic_files, desc="[Descriptor Gen]"):
-                        try:
-                            img_pil = Image.open(
-                                os.path.join(pb, f)).convert('RGB')
-                            img_np = np.array(img_pil)
-                            boxes, _, points = mp_handler.detect(img_np)
-                            if boxes is not None:
-                                emb = self.resnet(crop_face_without_forehead(
-                                    img_pil, boxes[0], points[0]).unsqueeze(0))
-                                np.save(os.path.join(
-                                    dp, f"{os.path.splitext(f)[0]}.npy"), emb[0].detach().numpy())
-                        except Exception:
-                            pass
-                finally:
-                    mp_handler.close()
+                # Keep known-good descriptors until replacements have been written.
+                self._generate_new_descriptors(pic_files, pb, dp)
 
             # [2026-01-24 Fix] Force delete stale index to ensure rebuild from new descriptors
             index_path = os.path.join(self.local_media_path, "faiss.index")
@@ -874,7 +859,7 @@ class FaceRecognitionSystem:
 
         LOGGER.info("Assets rebuild complete.")
 
-    def _incremental_voice_rebuild(self):
+    def _incremental_voice_rebuild(self, force=False):
         """[2026-04-24 Offline Resilience] Incremental voice rebuild.
         Only generates missing voice files. Never deletes existing files upfront.
         If gTTS fails (no network), existing files are preserved."""
@@ -891,6 +876,9 @@ class FaceRecognitionSystem:
             generic_texts[key] = txt
         hint_texts = dict(HINT_VOICE_TEXTS)
         hint_texts["hint_clothes"] = generic_texts.get("clothes", "請正確著裝")
+        prefixes = CONFIG.get("camera_voice_prefix", {})
+        if not isinstance(prefixes, dict):
+            prefixes = {}
 
         names = set()
         for f in os.listdir(pb):
@@ -906,18 +894,26 @@ class FaceRecognitionSystem:
         for key, txt in generic_texts.items():
             fn = f"_{key}.mp3"
             expected_files.add(fn)
-            if not os.path.isfile(os.path.join(vp, fn)):
+            if force or not os.path.isfile(os.path.join(vp, fn)):
                 tasks.append((fn, txt))
         for key, txt in hint_texts.items():
             fn = f"{key}.mp3"
             expected_files.add(fn)
-            if not os.path.isfile(os.path.join(vp, fn)):
+            if force or not os.path.isfile(os.path.join(vp, fn)):
                 tasks.append((fn, txt))
+            for cam_num in (0, 1):
+                prefix = str(prefixes.get(str(cam_num), prefixes.get(cam_num, ""))).strip()
+                if not prefix:
+                    continue
+                fn = f"{key}_cam{cam_num}.mp3"
+                expected_files.add(fn)
+                if force or not os.path.isfile(os.path.join(vp, fn)):
+                    tasks.append((fn, f"{prefix} {txt}"))
         for name in names:
             for key, txt in generic_texts.items():
                 fn = f"{name}_{key}.mp3"
                 expected_files.add(fn)
-                if not os.path.isfile(os.path.join(vp, fn)):
+                if force or not os.path.isfile(os.path.join(vp, fn)):
                     tasks.append((fn, f"{name}{txt}"))
 
         # Remove orphaned voice files (people removed from pic_bak)
@@ -935,16 +931,25 @@ class FaceRecognitionSystem:
             self._network_tasks_done["voice"] = True
             return
 
-        LOGGER.info(f"Stage 1/2: Generating {len(tasks)} missing voice files...")
+        self._network_tasks_done["voice"] = False
+        LOGGER.info(f"Stage 1/2: Generating {len(tasks)} voice files...")
         gen_success = 0
         gen_fail = 0
 
         def gen_one_voice(filename, text):
+            target = os.path.join(vp, filename)
+            tmp_target = f"{target}.{uuid.uuid4().hex}.tmp"
             try:
-                tts = gTTS(text=text, lang='zh-tw')
-                tts.save(os.path.join(vp, filename))
+                tts = gTTS(text=text, lang='zh-tw', timeout=10)
+                tts.save(tmp_target)
+                os.replace(tmp_target, target)
                 return True
             except Exception:
+                try:
+                    if os.path.exists(tmp_target):
+                        os.remove(tmp_target)
+                except Exception:
+                    pass
                 return False
 
         with ThreadPoolExecutor() as executor:
@@ -987,6 +992,16 @@ class FaceRecognitionSystem:
         self.state.comparison_interval = max(0.10, min(0.5, rt * 1.5))
         LOGGER.info(
             f"Auto-Tuning: Det {1/self.state.detection_interval:.1f} FPS, Rec {1/self.state.comparison_interval:.1f} FPS")
+        with torch.no_grad():
+            embedding = self.resnet(torch.zeros(1, 3, 160, 160))
+        if embedding.shape != (1, 512) or not torch.isfinite(embedding).all():
+            raise RuntimeError("Inference health check failed")
+        if self.state.ann_index.index is not None and self.state.ann_index.index.ntotal:
+            distances, person_ids = self.state.ann_index.search(embedding[0].detach().numpy(), k=1)
+            if distances is None or not person_ids or not np.isfinite(distances).all():
+                raise RuntimeError("Recognition index health check failed")
+        mp.close()
+        self.health.set(inference=True)
 
     def run(self):
         # [2026-01-19 Fix TTY] Backup terminal settings at startup
@@ -996,6 +1011,10 @@ class FaceRecognitionSystem:
             self.original_tty_settings = None
 
         app = QApplication(sys.argv)
+        self.health.start(int(os.environ.get("FACIAL_OTA_HEALTH_PORT", "8765")))
+        self._health_timer = QTimer()
+        self._health_timer.timeout.connect(lambda: self.health.pulse("gui"))
+        self._health_timer.start(1000)
 
         # [2026-01-30 Feature] Apply Global Theme
         try:
@@ -1080,39 +1099,85 @@ class FaceRecognitionSystem:
             os._exit(0)
 
     def setup_mqtt_client(self):
+        old_client = getattr(self, "mqtt_client", None)
+        if old_client:
+            try:
+                old_client.loop_stop()
+                old_client.disconnect()
+            except Exception:
+                pass
+
         s_ip = CONFIG.get("Server", {}).get("ip", "localhost")
         m_conf = CONFIG.get("MQTT", {})
         self.mqtt_broker_host = m_conf.get("broker_ip", s_ip)
         self.mqtt_port, self.mqtt_topic = m_conf.get(
             "port", 1883), m_conf.get("topic", "pvms/faces/updated")
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.mqtt_client = client
         client.on_connect = self.on_mqtt_connect
         client.on_message = self.on_mqtt_message
+        client.on_subscribe = self.on_mqtt_subscribe
+        client.on_disconnect = self.on_mqtt_disconnect
+        self.health.set(mqtt_connected=False, mqtt_subscribed=False, sync=False)
+        self._network_tasks_done["mqtt"] = False
         try:
             client.connect(self.mqtt_broker_host, self.mqtt_port, 60)
             client.loop_start()
-            self._network_tasks_done["mqtt"] = True
-            LOGGER.info("MQTT connected successfully.")
+            LOGGER.info("MQTT connection requested; waiting for broker acknowledgement.")
         except Exception as e:
             LOGGER.warning(f"MQTT connection failed: {e}. Will retry in background.")
 
     def on_mqtt_connect(self, client, userdata, flags, rc, properties=None):
-        if rc == 0:
+        if client is self.mqtt_client and rc == 0:
+            self.health.set(mqtt_connected=True)
             client.subscribe(self.mqtt_topic)
-            self.update_data_and_model(initial_run=True)
+            self._request_face_sync()
+
+    def on_mqtt_subscribe(self, client, userdata, mid, reason_codes, properties=None):
+        if client is not self.mqtt_client:
+            return
+        accepted = bool(reason_codes) and all(code in (0, 1, 2) for code in reason_codes)
+        self._network_tasks_done["mqtt"] = accepted
+        self.health.set(mqtt_subscribed=accepted)
+
+    def on_mqtt_disconnect(self, client, userdata, flags, reason_code, properties=None):
+        if client is self.mqtt_client:
+            self._network_tasks_done["mqtt"] = False
+            self.health.set(mqtt_connected=False, mqtt_subscribed=False, sync=False)
+            self._start_network_retry_loop()
+
+    def _request_face_sync(self):
+        self._face_sync_requested.set()
+        if hasattr(self, "_face_sync_thread") and self._face_sync_thread.is_alive():
+            return
+
+        def worker():
+            while not self._shutdown_flag:
+                if not self._face_sync_requested.wait(1):
+                    continue
+                self._face_sync_requested.clear()
+                if not self.update_data_and_model(initial_run=True):
+                    for _ in range(15):
+                        if self._shutdown_flag:
+                            return
+                        time.sleep(1)
+                    self._face_sync_requested.set()
+
+        self._face_sync_thread = threading.Thread(target=worker, daemon=True, name="mqtt-face-sync")
+        self._face_sync_thread.start()
 
     def on_mqtt_message(self, client, userdata, msg):
-        try:
-            self.update_data_and_model(initial_run=False)
-        except Exception:
-            pass
+        if client is self.mqtt_client:
+            self._request_face_sync()
 
     def update_data_and_model(self, initial_run=True):
         if not self.update_lock.acquire(blocking=False):
-            return
+            return False
+        self.health.set(sync=False)
+        self._network_tasks_done["sync"] = False
         try:
             if not self._sync_files_with_server():
-                return
+                return False
             pb, dp = os.path.join(self.local_media_path, "pic_bak"), os.path.join(
                 self.local_media_path, "descriptors")
             pic_map = {os.path.splitext(f)[0]: f for f in os.listdir(
@@ -1128,11 +1193,22 @@ class FaceRecognitionSystem:
                         os.remove(os.path.join(dp, f))
                     except Exception:
                         pass
-                self._generate_new_descriptors(new_files, pb, dp)
+                descriptors_ok = self._generate_new_descriptors(new_files, pb, dp)
+                self.health.set(index=False)
                 f, _, _, _, _ = self._load_features_from_disk()
                 self.state.features_dict = f
                 self._update_profile_dict()
                 self._load_or_build_index(force_rebuild=True)
+                self.health.set(index=True)
+                self._incremental_voice_rebuild()
+                if not descriptors_ok:
+                    return False
+            self._network_tasks_done["sync"] = True
+            self.health.set(sync=True)
+            return True
+        except Exception:
+            LOGGER.exception("Face synchronization failed; pending retry.")
+            return False
         finally:
             self.update_lock.release()
 
@@ -1155,21 +1231,41 @@ class FaceRecognitionSystem:
         # [2026-01-24 Fix] 改用 MediaPipe，與辨識端保持一致
         from init.mediapipe_handler import MediaPipeHandler
         mp_handler = MediaPipeHandler(static_image_mode=True, max_num_faces=1)
+        success = True
         try:
             for f in tqdm(new_files, desc="[1/2] Descriptor Generation"):
                 try:
+                    target = os.path.join(dp, f"{os.path.splitext(f)[0]}.npy")
+                    if os.path.exists(target) and os.path.getmtime(target) >= os.path.getmtime(os.path.join(pb, f)):
+                        continue
                     img_pil = Image.open(os.path.join(pb, f)).convert('RGB')
                     img_np = np.array(img_pil)
                     boxes, _, points = mp_handler.detect(img_np)
                     if boxes is not None:
                         emb = self.resnet(crop_face_without_forehead(
                             img_pil, boxes[0], points[0]).unsqueeze(0))
-                        np.save(os.path.join(
-                            dp, f"{os.path.splitext(f)[0]}.npy"), emb[0].detach().numpy())
+                        vector = emb[0].detach().numpy()
+                        if vector.shape != (512,) or not np.isfinite(vector).all():
+                            raise ValueError("Invalid descriptor embedding")
+                        temporary = target + "." + uuid.uuid4().hex + ".tmp"
+                        try:
+                            with open(temporary, "xb") as output:
+                                np.save(output, vector, allow_pickle=False)
+                                output.flush()
+                                os.fsync(output.fileno())
+                            os.replace(temporary, target)
+                            sync_directory(dp)
+                        finally:
+                            if os.path.exists(temporary):
+                                os.remove(temporary)
+                    else:
+                        success = False
                 except Exception:
-                    pass
+                    success = False
+                    LOGGER.exception("Descriptor generation failed; existing data retained.")
         finally:
             mp_handler.close()
+        return success
 
     def _load_features_from_disk(self):
         dp = os.path.join(self.local_media_path, "descriptors")
@@ -1190,11 +1286,13 @@ class FaceRecognitionSystem:
         return feat, xt, yt, xv, yv
 
     def _load_features_and_profiles(self):
+        self.health.set(index=False)
         try:
             f, _, _, _, _ = self._load_features_from_disk()
             self.state.features_dict = f
             self._update_profile_dict()
             self._load_or_build_index(force_rebuild=False)
+            self.health.set(index=True)
             # [2026-02-01 Optimization] Disable unused Part Feature Generation to speed up startup
             # self._load_part_features()
         except Exception as e:
@@ -1322,6 +1420,7 @@ class FaceRecognitionSystem:
 
         self.cameras = [CameraSystem(ip, i, n, self, CONFIG)
                         for i, ip in target_source if ip != "0"]
+        self.health.cameras = [cam.frame_num for cam in self.cameras if not CONFIG[CAMERA[cam.frame_num]].get("close", False)]
 
         for cam in self.cameras:
             if CONFIG.get("full_screen", False):
@@ -1340,35 +1439,54 @@ class FaceRecognitionSystem:
     def _reload_configuration(self):
         """Reload configuration and restart camera systems."""
         LOGGER.info("Reloading configuration and restarting subsystems...")
+        app = QApplication.instance()
+        old_quit_on_last_window = app.quitOnLastWindowClosed() if app else True
+        if app:
+            app.setQuitOnLastWindowClosed(False)
 
         # 1. Terminate existing cameras
         if hasattr(self, 'cameras'):
             for cam in self.cameras:
-                # We need a clean way to close the window and stop threads
-                # cam.win.close() triggers terminate via closeEvent, but let's be explicit
                 try:
-                    cam.win.close()  # This triggers cam.terminate
+                    if hasattr(cam, 'win'):
+                        cam.win.close()  # This triggers cam.terminate
+                    QApplication.processEvents()
+                    if not getattr(cam, 'stop_threads', False):
+                        class _ReloadCloseEvent:
+                            def accept(self): pass
+                        cam.terminate(_ReloadCloseEvent())
                 except Exception as e:
                     LOGGER.error(f"Error closing camera window: {e}")
 
-            # Wait a bit for threads to die?
-            # Or just clear the list. CameraSystem.terminate sets stop_threads=True.
             self.cameras = []
 
         # 2. Reload Config
-        global CONFIG
+        global CONFIG, API
         try:
             with open(os.path.join(os.path.dirname(__file__), "config.json"), "r", encoding="utf-8") as f:
                 new_config = json.load(f)
 
             # [2026-01-30 Fix] Check if asset rebuild is needed
             # Rebuild if 'say' (voice content) or 'Server' (staff list source) changed
-            need_rebuild = (new_config.get("say") != CONFIG.get("say")) or \
-                           (new_config.get("Server") != CONFIG.get("Server"))
+            say_changed = (
+                new_config.get("say") != CONFIG.get("say") or
+                new_config.get("camera_voice_prefix") != CONFIG.get("camera_voice_prefix")
+            )
+            server_changed = new_config.get("Server") != CONFIG.get("Server")
+            need_rebuild = say_changed or server_changed
 
             # Update global CONFIG
             CONFIG.clear()
             CONFIG.update(new_config)
+            API = build_api_client(CONFIG)
+            import init.function as function
+            function.CONFIG = CONFIG
+            function.API = build_api_client(CONFIG)
+            for notice in self.state.hazard_notices:
+                notice.configure(CONFIG)
+            if server_changed:
+                self._network_tasks_done["sync"] = False
+                self._network_tasks_done["mqtt"] = False
             LOGGER.info("Configuration reloaded from disk.")
 
             # [2026-01-30 Fix] Reload Theme
@@ -1390,7 +1508,7 @@ class FaceRecognitionSystem:
                         "Config changed (Say/Server), triggering asset rebuild...")
                     # This handles syncing, voice generation, and descriptor generation
                     # Note: This is blocking, UI might freeze briefly
-                    self._rebuild_assets()
+                    self._rebuild_assets(force_voice=say_changed)
                     # [2026-04-24 Fix] Reload features into memory after disk rebuild
                     # Without this, self.state.features_dict and ann_index remain stale
                     self._load_features_and_profiles()
@@ -1406,7 +1524,6 @@ class FaceRecognitionSystem:
             # [2026-01-30 Fix] Sync function.py CONFIG global variable
             # function.py loads its own CONFIG copy on import, which becomes stale on reload.
             # We must explicitly update it.
-            import init.function as function
             function.CONFIG = CONFIG
 
             # [2026-02-06 Fix] Sync init.model CONFIG global variable
@@ -1420,9 +1537,13 @@ class FaceRecognitionSystem:
 
             LOGGER.info(
                 "Synced configuration to function and init.model modules.")
+            if server_changed:
+                self.setup_mqtt_client()
 
         except Exception as e:
             LOGGER.error(f"Failed to reload config.json: {e}")
+            if app:
+                app.setQuitOnLastWindowClosed(old_quit_on_last_window)
             return
 
         # 3. Re-setup cameras with new config
@@ -1432,6 +1553,9 @@ class FaceRecognitionSystem:
             LOGGER.info("Cameras re-initialized.")
         except Exception as e:
             LOGGER.error(f"Failed to setup cameras: {e}")
+        finally:
+            if app:
+                app.setQuitOnLastWindowClosed(old_quit_on_last_window)
 
     def update_inout_log(self):
         """Refresh today's in/out state once.
@@ -1502,14 +1626,8 @@ class FaceRecognitionSystem:
                 # Task 1: Sync files with server
                 if not self._network_tasks_done["sync"]:
                     try:
-                        if self._sync_files_with_server():
-                            self._network_tasks_done["sync"] = True
+                        if self.update_data_and_model(initial_run=True):
                             LOGGER.info("[Retry] Server sync completed.")
-                            # After sync, rebuild descriptors incrementally
-                            try:
-                                self.update_data_and_model(initial_run=True)
-                            except Exception as e:
-                                LOGGER.error(f"[Retry] Incremental model update failed: {e}")
                         else:
                             LOGGER.warning("[Retry] Server sync failed, will retry.")
                     except Exception as e:
@@ -1518,7 +1636,8 @@ class FaceRecognitionSystem:
                 # Task 2: Voice files
                 if not self._network_tasks_done["voice"]:
                     try:
-                        self._incremental_voice_rebuild()
+                        with self.update_lock:
+                            self._incremental_voice_rebuild()
                     except Exception as e:
                         LOGGER.error(f"[Retry] Voice rebuild failed: {e}")
 

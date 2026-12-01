@@ -26,11 +26,11 @@ default_config = {
     "say": {
         "in": "請進入",
         "out": "請離開",
-        "clothes": "請正確著裝",
-        "hint_eye_occluded": "眼部遮擋",
-        "hint_nose_occluded": "鼻子被遮擋",
-        "hint_mouth_occluded": "嘴巴被遮擋",
-        "hint_nose_mouth_occluded": "口鼻被遮擋"
+        "clothes": "請正確著裝"
+    },
+    "camera_voice_prefix": {
+        "0": "攝影機1",
+        "1": "攝影機2"
     },
     "inCamera": {
         "close": False,
@@ -43,13 +43,20 @@ default_config = {
     "door": "0",
     "Schedule": {
         "enabled": False,
+        "mode": "schedule",
         "in_periods": [
-            {"start": "06:00", "end": "12:00"},
-            {"start": "13:00", "end": "17:00"}
+            {"start": "06:00:00", "end": "12:00:00"},
+            {"start": "13:00:00", "end": "17:00:00"}
         ]
     },
     "Clothes_detection": False,
+    "hazard_notice_enabled": False,
+    "hazard_notice_seconds": 5,
     "Clothes_show": False,
+    "Clothes_model": "leeyunjai_ppe-11s.pt",
+    "Clothes_model_helmet_class": 0,
+    "Clothes_model_vest_class": 4,
+    "Clothes_gate_hold_seconds": 2.0,
     "min_face": 450,
     "max_face": 700,
     "test_mod": False,
