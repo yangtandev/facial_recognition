@@ -1,6 +1,6 @@
 # 人臉辨識系統操作手冊
 
-本次正式目標為 **v1.5.3**，僅更新文件以驗證自動更新；程式、模型、依賴、部署清單及遷移均與 v1.5.2 相同。正式機維持 production，支援所有專案（包含 jenyi-xg）。發布成功與現場驗收分別記錄，不預先宣稱 v1.5.3 已在現場通過。
+`main` 是開發與整合分支，目前包含 **v1.6.0-rc.1** 的程式。危害告知預設關閉，新版後端聯調仍待完成。**v1.5.3** 是目前的正式版，其程式、模型、依賴與部署契約沿用 v1.5.2。測試機及正式機依各自角色從 Git tag 選版。驗收狀態見 [版本紀錄](RELEASE_NOTES.md)。
 
 - [正式機完整安裝與驗收步驟](PRODUCTION_OTA_SETUP.md)：既有機接入、新機初裝、進度及排錯。current 套件不一定包含這份額外文件，也可閱讀[本版線上教學](https://github.com/yangtandev/facial_recognition/blob/v1.5.3/PRODUCTION_OTA_SETUP.md)。
 - [v1.5.3 自動更新驗證](#ota-v153-auto)：現場只讀狀態，不跑 setup、git pull 或重啟 poll。
@@ -25,7 +25,7 @@
 
 ## 1. 準備與主機角色
 
-- 現場主機：Ubuntu、桌面顯示環境、Python 3.10+、攝影機、業務 API／照片來源及 MQTT。
+- 現場主機需有 Ubuntu、桌面顯示環境、攝影機、業務 API／照片來源及 MQTT。OTA 工具使用 Python 3.10+，目前應用程式部署契約使用 Python 3.12／x86_64。
 - 主機主動對外連 GitHub HTTPS 與 SMTP；可透過 AnyDesk 首次設定，不需要 inbound SSH 或中介機。
 - 本版各主機直接查詢 Git tags，並透過 SMTP 寄送失敗通知；既有 Release updater 需依第 6.4 節一次性遷移。
 - 部署清單的 Python minor／CPU 架構必須與主機相符；Python 本體及系統套件另行維護。
@@ -46,33 +46,36 @@
 
 ### 1.1 開發機
 
-1. 已有專案、venv、config 時沿用；新環境先準備必要系統套件：
+1. 已有專案及 config 時沿用。準備 Python 3.12 與系統套件。以下以 Ubuntu 24.04 為例，Ubuntu 22.04 先依 [第 2.4 節](#python312-on-jammy) 並裝 Python 3.12。
 
    ```bash
    sudo apt update
-   sudo apt install -y build-essential git git-lfs python3-venv ffmpeg libxcb-xinerama0 libxcb-xfixes0 libxcb-shape0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0
+   sudo apt install -y build-essential git git-lfs python3.12-venv ffmpeg libxcb-xinerama0 libxcb-xfixes0 libxcb-shape0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0
    ```
 
 2. 尚無專案才下載：
 
    ```bash
-   git clone https://github.com/yangtandev/facial_recognition.git
+   git clone --branch main https://github.com/yangtandev/facial_recognition.git &&
    cd facial_recognition
    ```
 
-3. 確認 Python 與現場相符，取得模型及依賴；已運行服務時先安排維護：
+3. 下載 Git LFS 模型（含 YOLO11 PPE 模型），並安裝 `requirements.txt` 的鎖定依賴。既有 venv 必須是 3.12，版本不符時先準備相符的環境。若已有服務運行，先安排維護。
 
    ```bash
-   git lfs install
-   git lfs pull
-   if [ ! -d venv ]; then python3 -m venv venv; fi
+   git lfs install &&
+   git lfs pull &&
+   (test -d venv || python3.12 -m venv venv) &&
+   venv/bin/python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
    venv/bin/python -m pip install -r requirements.txt
    ```
 
-4. 已有 config.json 先備份、保留原值；尚無設定時才產生：
+4. 新環境從 `setting/build_config.py` 產生自己的 `config.json`，再填入該台的 API、相機與地點。既有設定先備份並沿用。OTA 更新會從 `ota/deploy.json` 補入缺少的預設欄位並保留現場值。
 
    ```bash
-   if [ ! -f config.json ]; then venv/bin/python setting/build_config.py; fi
+   if [ ! -e config.json ] && [ ! -L config.json ]; then
+       venv/bin/python setting/build_config.py
+   fi &&
    venv/bin/python ui/setting_tool.py
    ```
 
@@ -101,13 +104,17 @@
 
 ### 2.1 下載工具與環境檢查（全新主機）
 
-在日後執行服務的桌面帳號操作，不以 root 安裝。建議 Ubuntu 24.04／Python 3.12／x86_64；Ubuntu 22.04 先依第 2.4 節並裝 Python 3.12。已有專案或 config 的主機使用第 4.1 節，不刪除重裝。
+使用日後執行服務的桌面帳號操作。已有專案或 config 的主機依 [第 4.1 節](#ota-enrollment) 接入。
+
+固定版安裝腳本以系統預設的 `python3` 建立 venv。以下完整初裝流程適用於 Ubuntu 24.04／x86_64，且 `python3` 必須是 3.12。Ubuntu 22.04 並裝 Python 3.12 後，既有主機依 OTA 接入流程選擇相符的 Python，保留系統預設 Python。
 
 以下僅適用沒有 `$HOME/facial_recognition` 目錄的新主機；固定使用已發布 v1.5.2 初裝來源，後續由 OTA 自行升到 v1.5.3。兩版執行碼、模型及依賴相同。
 
 ```bash
 sudo apt update &&
-sudo apt install -y git git-lfs python3-venv pciutils
+sudo apt install -y git git-lfs python3.12-venv pciutils &&
+python3 -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
+test "$(uname -m)" = x86_64 &&
 test ! -e "$HOME/facial_recognition" &&
 git clone --branch v1.5.2 --single-branch https://github.com/yangtandev/facial_recognition.git "$HOME/facial_recognition" &&
 cd "$HOME/facial_recognition" &&
@@ -119,13 +126,15 @@ bash install.sh --preflight
 
 ### 2.2 全新主機初裝，再接入 OTA
 
-僅在第 2.1 節固定來源、尚無 config 的專案中執行完整安裝：
+僅在第 2.1 節固定來源、尚無 config 的專案中執行完整安裝。命令會在安裝前後檢查 Python 版本。
 
 ```bash
 cd "$HOME/facial_recognition" &&
 test ! -e config.json &&
 test ! -L config.json &&
-bash install.sh
+python3 -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
+bash install.sh &&
+venv/bin/python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))'
 ```
 
 1. 角色選 production，repo 填 yangtandev/facial_recognition，輸入 GitHub 唯讀 token、SMTP 與管理員信箱，選 y 測信並確認實際收到。
@@ -1066,7 +1075,7 @@ journalctl --user -u facial_recognition.service -u facial-ota-poll.service -u fa
 
 ### 7.3 設定與備份
 
-- GUI 齒輪／venv/bin/python ui/setting_tool.py 修改設定；目前 app 為 state_dir/current。
+- GUI 齒輪／venv/bin/python ui/setting_tool.py 修改設定；目前 app 為 state_dir/current。現場 `config.json` 保存在各台主機，設定預設值由程式與 OTA 契約提供。
 - LAN Web：http://主機IP:5000，僅限可信內網；GUI／Web 預設密碼 admin。
 - OTA 驗收期間設定寫入被拒絕時，等待更新完成。
 - 備份 config、共享資料、金鑰、私有 agent 設定與 state_dir SQLite／復原資料；資料庫用一致性備份或先停 poll／notify。

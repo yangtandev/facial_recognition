@@ -3,7 +3,7 @@
 本文件以 **v1.5.3** 為本次 app 驗收目標，不代表日後的最新版本。下載工具與全新機初裝固定使用已驗證 v1.5.2；接入後由 OTA 自行更新到 v1.5.3。兩版程式、模型、依賴及部署契約相同，只有文件不同。
 
 - app 目標 tag：`v1.5.3`，commit 依開發端發布結果核對。
-- 初裝／工具來源：`v1.5.2`，commit `736968aeb453298f443724d8dfe684c4170b62a5`。
+- 初裝／工具來源：`v1.5.2`，commit `736968aeb453298f443724d8dfe684c4170b62a5`。開發整合在 `main`，正式機以已放行的正式 tag 選版。
 - 適用所有專案，包含 `jenyi-xg`；正式機角色維持 `production`，不安裝 RC。
 - 應用程式需要 Linux、`x86_64`、Python `3.12`；OTA 工具需要系統 Python `3.10+`。
 - 每台沿用自己的 API、location ID、攝影機、照片來源、UUID 與資料。
@@ -201,11 +201,15 @@ journalctl --user -u facial_recognition.service -u facial-ota-setup.service -u f
 
 ## 7. 全新主機：先安裝辨識程式
 
-只適用完全沒有原專案與設定的主機。建議 Ubuntu 24.04 桌面版、x86_64；以下 apt 指令以 Ubuntu 24.04 為準。使用日後執行服務的桌面帳號，先準備好該台實際 API、地點、照片來源、相機及 SMTP 設定。
+只適用完全沒有原專案與設定的主機。使用日後執行服務的桌面帳號，準備該台的 API、地點、照片來源、相機及 SMTP 設定。
+
+固定版安裝腳本以系統預設的 `python3` 建立 venv。以下完整初裝流程適用於 Ubuntu 24.04／x86_64，且 `python3` 必須是 3.12。Ubuntu 22.04 並裝 Python 3.12 後，既有主機依 OTA 接入流程選擇相符的 Python，保留系統預設 Python。
 
 ```bash
 sudo apt update &&
-sudo apt install -y git git-lfs python3.12-venv
+sudo apt install -y git git-lfs python3.12-venv &&
+python3 -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
+test "$(uname -m)" = x86_64
 ```
 
 只有 `$HOME/facial_recognition` 不存在時才下載；已存在就回到第 1 節判定，不刪除重裝：
@@ -218,13 +222,15 @@ test "$(git rev-parse HEAD)" = "736968aeb453298f443724d8dfe684c4170b62a5" &&
 bash install.sh --preflight
 ```
 
-確認 `config_exists=false`、Python／架構及環境正確後，才執行唯一需要完整安裝精靈的步驟：
+確認 `config_exists=false`、Python／架構及環境正確後，執行完整安裝。命令會在安裝前後檢查 Python 版本。
 
 ```bash
 cd "$HOME/facial_recognition" &&
 test ! -e config.json &&
 test ! -L config.json &&
-bash install.sh
+python3 -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
+bash install.sh &&
+venv/bin/python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))'
 ```
 
 精靈填 `production`、GitHub 唯讀 token、SMTP 並測信，再填這台自己的照片來源伺服器、IN／OUT RTSP、媒體路徑、API 與 location ID。`jenyi-xg` 使用其真實現場資料，不接受不相符的 demosite 預設值；伺服器帳密是照片來源伺服器的資料。
