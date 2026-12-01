@@ -17,7 +17,8 @@ import uuid
 
 from ota.core import (Store, atomic_json, digest, file_lock, migrate_config,
                       read_json, request, safe_extract, select_release,
-                      sync_directory, sync_tree, version_key, error_summary, timestamp)
+                      sync_directory, sync_tree, version_key, error_summary, timestamp,
+                      host_boot_id, links_offline, NetworkInterruption, retry_reason)
 from ota.notifications import mail_once, validate_smtp
 
 SHARED = ("media", "voice", "data", "log", "reports", "img_log")
@@ -66,9 +67,12 @@ class Agent:
             validate_smtp(self.config.get("smtp"))
         self.service = "facial_recognition.service"
         self.port = int(self.config.get("health_port", 8765))
-        for name in ("startup_timeout", "stable_seconds", "poll_seconds"):
+        for name in ("startup_timeout", "stable_seconds", "poll_seconds", "auto_retry_seconds"):
             if name in self.config and (not math.isfinite(float(self.config[name])) or float(self.config[name]) <= 0):
                 raise ValueError("Timeouts/intervals must be positive")
+        limit = self.config.get("auto_retry_limit", 3)
+        if type(limit) is not int or not 0 <= limit <= 100:
+            raise ValueError("auto_retry_limit must be an integer from 0 to 100")
         if not (self.shared / "config.json").is_file():
             raise ValueError("Shared config.json must already exist")
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -217,6 +221,7 @@ class Agent:
         deadline = time.monotonic() + float(self.config.get("startup_timeout", 180))
         stable = float(self.config.get("stable_seconds", 60))
         started, boot, initial = None, None, None
+        value = {}
         problem = "health endpoint unavailable"
         while time.monotonic() < deadline + stable:
             try:
@@ -238,6 +243,8 @@ class Agent:
             if now >= deadline and started is None:
                 break
             time.sleep(2)
+        if value.get("core_ok") is True and value.get("external_ok") is False and links_offline():
+            raise NetworkInterruption("Health validation failed with all network links down")
         raise RuntimeError("Startup/health validation timed out: " + problem)
 
     def point(self, path):
@@ -414,6 +421,7 @@ class Agent:
         identity = self.identity()
         data = {"from_version": old_info["version"], "target_version": release["tag_name"],
                 "old_path": str(old), "old_info": old_info, "sha256": manifest["sha256"],
+                "host_boot_id": host_boot_id(),
                 "running_version": old_info["version"], "service_healthy": old_status.get("healthy") is True}
         self.store.record(attempt, "preparing", data, identity)
         try:
@@ -444,6 +452,7 @@ class Agent:
                                 rollback="not_needed")
                     self.store.record(attempt, "success", data, identity)
                 except Exception as error:
+                    data["retry_reason"] = retry_reason(error)
                     data["error"] = error_summary(error)
                     data.setdefault("failed_at", timestamp())
                     self.rollback(attempt, data, identity)
@@ -455,7 +464,7 @@ class Agent:
             if row["phase"] not in ("preparing", "prepared"):
                 # Persistence/rollback errors must never be reported as a preparation failure.
                 raise
-            data.update(error=error_summary(error), rollback="not_needed")
+            data.update(error=error_summary(error), rollback="not_needed", retry_reason=retry_reason(error))
             try:
                 data["service_healthy"] = self.check(old_info).get("healthy") is True
             except Exception:
@@ -535,6 +544,13 @@ class Agent:
         for row in self.store.unfinished():
             data = json.loads(row["data"])
             identity = self.identity()
+            boot = host_boot_id()
+            if data.get("host_boot_id") and boot and data["host_boot_id"] != boot:
+                data["recovered_boot_id"] = boot
+            # Any unfinished checkpoint proves another unexplained interruption,
+            # even if its original failure was confirmed network loss. Preserve
+            # that error/audit, but require explicit retry for this interrupted work.
+            data["retry_reason"] = None
             data.setdefault("error", "InterruptedUpdate")
             if row["phase"] in ("preparing", "prepared"):
                 data.update(rollback="not_needed", service_healthy=False)
@@ -587,8 +603,17 @@ class Agent:
             while candidate := select_release(releases, self.config["role"], info["version"]):
                 # A terminal result ends this cycle; do not fall back to older tags.
                 if candidate["tag_name"] in completed:
-                    self.poll_record(poll, "no_update")
-                    return
+                    if not self.store.auto_retry(candidate["tag_name"],
+                            float(self.config.get("auto_retry_seconds", 900)),
+                            self.config.get("auto_retry_limit", 3)):
+                        self.poll_record(poll, "no_update")
+                        return
+                    # Full stability verification before preparing/stopping recognition.
+                    try:
+                        self.wait_healthy(info)
+                    except Exception:
+                        self.poll_record(poll, "retry_waiting_health", selected_version=candidate["tag_name"])
+                        return
                 try:
                     manifest = self.manifest(candidate)
                 except (OSError, ValueError, KeyError, TypeError) as error:
@@ -599,7 +624,8 @@ class Agent:
                     self.store.record(str(uuid.uuid4()), "failed", {
                         "from_version": info["version"], "target_version": candidate["tag_name"],
                         "running_version": info["version"], "error": error_summary(error),
-                        "rollback": "not_needed", "service_healthy": baseline_healthy}, identity)
+                        "rollback": "not_needed", "service_healthy": baseline_healthy,
+                        "retry_reason": retry_reason(error)}, identity)
                     self.poll_record(poll, "manifest_failed", selected_version=candidate["tag_name"])
                     break
                 if manifest is None:

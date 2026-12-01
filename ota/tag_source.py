@@ -10,10 +10,11 @@ import re
 import runpy
 import shutil
 import subprocess
+import threading
 import urllib.parse
 import zipfile
 
-from ota.core import atomic_json, digest, read_json, request, sync_tree
+from ota.core import atomic_json, digest, read_json, request, sync_tree, NetworkInterruption, links_offline
 from ota.package_release import INCLUDE, REQUIRED
 
 CONTRACT = "ota/deploy.json"
@@ -102,7 +103,7 @@ def matches(path, item):
 
 def git_environment(config):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+           "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
     # Credentials stay out of command lines, files and exception output.
     if config.get("github_token"):
         count = int(env.get("GIT_CONFIG_COUNT", "0"))
@@ -114,9 +115,38 @@ def git_environment(config):
 
 
 def git(directory, config, *args, input=None):
-    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true",
-                           "-C", str(directory), *args], env=git_environment(config), input=input,
-                          check=True, capture_output=True, text=True, timeout=1800).stdout.strip()
+    # Git can report a broken transfer only after connectivity returns. Keep
+    # positive link-loss evidence for this command, never across commands.
+    network_command = any(command in args for command in ("fetch", "checkout"))
+    offline, stop = threading.Event(), threading.Event()
+    if network_command and links_offline():
+        offline.set()
+
+    def observe():
+        while not stop.wait(1):
+            if links_offline():
+                offline.set()
+
+    watcher = threading.Thread(target=observe, daemon=True)
+    if network_command:
+        watcher.start()
+    try:
+        try:
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true",
+                                  "-C", str(directory), *args], env=git_environment(config), input=input,
+                                  check=True, capture_output=True, text=True, timeout=1800).stdout.strip()
+        except subprocess.CalledProcessError as error:
+            # Never persist stderr: it may contain credentials/URLs.
+            diagnostics = (error.stderr or "").lower()
+            if network_command and (offline.is_set() or links_offline()) and any(text in diagnostics for text in (
+                    "could not resolve host", "network is unreachable", "couldn't connect to server",
+                    "failed to connect", "connection reset", "connection timed out", "recv failure", "early eof")):
+                raise NetworkInterruption("Git transfer failed after observed network link loss") from None
+            raise
+    finally:
+        stop.set()
+        if network_command:
+            watcher.join()
 
 
 def checkout(target, config, commit):
@@ -176,6 +206,9 @@ def materialize_models(source, manifest, agent, files):
         if matches(cached, item):
             shutil.copyfile(cached, path)
         else:
+            # Global filters are deliberately isolated; checkout otherwise exits
+            # successfully without materializing even already fetched objects.
+            git(source, agent.config, "lfs", "install", "--local", "--skip-repo")
             git(source, agent.config, "-c", "lfs.url=https://github.com/" + agent.config["repo"] + ".git/info/lfs",
                 "lfs", "fetch", "--include=" + name, "--exclude=", "origin", manifest["commit"])
             git(source, agent.config, "lfs", "checkout", name)
@@ -348,6 +381,8 @@ def obtain_wheel(agent, app, item):
             output.write(chunk)
         output.flush()
         os.fsync(output.fileno())
+    if total < item["size"] and links_offline():
+        raise NetworkInterruption("Wheel transfer truncated with all network links down")
     if not matches(temporary, item):
         raise ValueError("Wheel integrity check failed")
     os.replace(temporary, wheel)

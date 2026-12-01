@@ -1,15 +1,20 @@
 """Durable storage, tag selection and safe filesystem/network primitives."""
 import contextlib
 import copy
+import errno
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
 import random
 import re
 import sqlite3
+import socket
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -191,6 +196,70 @@ def error_summary(error):
     return type(error).__name__
 
 
+def host_boot_id():
+    try:
+        return str(uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+    except (OSError, ValueError):
+        return None
+
+
+def links_offline():
+    """Positive loss of usable links or IP configuration; unknown fails closed."""
+    try:
+        states = [path.read_text().strip() for path in Path("/sys/class/net").glob("*/operstate")
+                  if path.parent.name != "lo"]
+        if not states:
+            return False
+        if all(state == "down" for state in states):
+            return True
+        # NetworkManager can remove the connection/IP while Ethernet carrier
+        # remains up. Carrier alone is not evidence of usable connectivity.
+        interfaces = json.loads(subprocess.check_output(
+            ["ip", "-j", "address", "show"], text=True, stderr=subprocess.DEVNULL, timeout=3))
+        if not isinstance(interfaces, list) or not interfaces:
+            return False
+        found = False
+        for interface in interfaces:
+            if not isinstance(interface, dict) or not isinstance(interface.get("ifname"), str):
+                return False
+            if interface["ifname"] == "lo":
+                continue
+            found = True
+            if not isinstance(interface.get("addr_info"), list):
+                return False
+            for item in interface["addr_info"]:
+                if item.get("family") not in ("inet", "inet6"):
+                    return False
+                address = ipaddress.ip_address(item["local"])
+                if not (address.is_loopback or address.is_unspecified
+                        or address.version == 6 and address.is_link_local):
+                    return False
+        return found
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
+class NetworkInterruption(RuntimeError):
+    pass
+
+
+def retry_reason(error):
+    # HTTP, TLS, generic timeouts and program errors do not prove link loss.
+    if isinstance(error, NetworkInterruption):
+        return "network_interruption"
+    if isinstance(error, urllib.error.HTTPError):
+        return None
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    if isinstance(error, (TimeoutError, http.client.IncompleteRead)) and links_offline():
+        return "network_interruption"
+    if isinstance(error, OSError) and error.errno in (
+            errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH,
+            errno.ECONNRESET, errno.ECONNABORTED, socket.EAI_AGAIN):
+        return "network_interruption"
+    return None
+
+
 def safe_extract(archive, destination, max_bytes=20 * 1024**3):
     """No links/devices/traversal, including on Python 3.10 (no filter API)."""
     destination = Path(destination)
@@ -293,6 +362,8 @@ class Store:
         now = timestamp()
         if phase in ("rolling_back", "failed", "rollback_failed"):
             data.setdefault("failed_at", now)
+        if phase in ("failed", "rollback_failed"):
+            data.setdefault("finished_epoch", time.time())
         if phase == "rolling_back":
             data.setdefault("rollback_started_at", now)
         if phase == "rollback_failed":
@@ -300,7 +371,7 @@ class Store:
         if phase == "failed" and data.get("rollback") == "success":
             data.setdefault("rollback_completed_at", now)
         public = {key: data[key] for key in ("from_version", "target_version", "sha256", "running_version",
-                  "service_healthy", "rollback", "error", "rollback_error", "failed_at",
+                  "service_healthy", "rollback", "error", "rollback_error", "failed_at", "retry_reason",
                   "rollback_started_at", "rollback_failed_at", "rollback_completed_at", "operation") if key in data}
         event = {"event_id": str(uuid.uuid4()), "device_id": identity["device_id"],
                  "project": identity.get("project", "unknown"),
@@ -378,6 +449,19 @@ class Store:
         with self.connect() as db:
             return {row[0] for row in db.execute("SELECT tag FROM attempts WHERE phase IN ('success','failed','rollback_failed')")}
 
+    def auto_retry(self, tag, interval, limit):
+        """Lifetime budget per tag, including manual attempts; never reset on reboot."""
+        with self.connect() as db:
+            rows = db.execute("SELECT phase,data FROM attempts WHERE tag=? ORDER BY updated", (tag,)).fetchall()
+        if not rows or len(rows) > limit:
+            return False
+        for row in rows:
+            data = json.loads(row["data"])
+            if row["phase"] != "failed" or data.get("retry_reason") != "network_interruption":
+                return False
+        last = json.loads(rows[-1]["data"])
+        return time.time() >= last.get("finished_epoch", float("inf")) + interval
+
     def latest_summary(self):
         with self.connect() as db:
             row = db.execute("SELECT id,phase,data FROM attempts ORDER BY updated DESC LIMIT 1").fetchone()
@@ -386,7 +470,7 @@ class Store:
             data = json.loads(row["data"])
             return {"attempt_id": row["id"], "phase": row["phase"], **{key: data[key] for key in
                 ("target_version", "from_version", "operation", "rollback", "error", "rollback_error", "failed_at",
-                 "rollback_started_at", "rollback_failed_at", "rollback_completed_at") if key in data}}
+                 "rollback_started_at", "rollback_failed_at", "rollback_completed_at", "retry_reason") if key in data}}
 
 
 @contextlib.contextmanager

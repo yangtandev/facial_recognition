@@ -9,10 +9,28 @@
 - 每台沿用自己的 API、location ID、攝影機、照片來源、UUID 與資料。
 - 本版不含另行演練的斷網自動重試修改。
 
+## 適用範圍：特殊功能分支不能直接接入通用版
+
+「適用所有專案」指 API／地點不同的主機可使用相同通用版本，不代表保留每個 Git 分支的功能。現行 OTA 按同一 repo 的正式 tags 選版，不讀原專案目前的 branch，也沒有已實作的 branch／channel 設定。
+
+若主機使用 `helmet-only-clothes-check`，且需保留其安全帽單獨通過服裝 gate 的行為，**不要直接執行本文件第 4 節接入通用 OTA**。工具下載不會切換原專案 branch，但接入後服務會改成執行正式 tag 的套件；原目錄仍顯示 helmet-only branch，並不代表實際執行的程式仍有 helmet-only 功能。
+
+需先為該功能分支補齊 OTA 健康／部署整合與獨立發布通道，驗證只收該通道的正常正式版。通道仍可涵蓋所有專案，不是恢復 API 專案白名單。現行通用 agent 不支援自訂 tag 前綴；不能只填一個 branch／channel 欄位就視為已隔離，也不能在同一 repo 發布一般 `vX.Y.Z` 的 helmet 專用 tag，以免現有通用 agent 誤收。這些通道功能目前尚未實作／發布。
+
+接入前可唯讀確認原分支與實際服務路徑：
+
+```bash
+git -C "$HOME/facial_recognition" branch --show-current
+systemctl --user show facial_recognition.service -p WorkingDirectory -p MainPID
+```
+
+已接入者依第 5 節查 selected_build 與服務實際版本，不只看原專案 branch；如已切換成通用版，須另行核對備份與還原方案，不以切換原目錄 Git branch 代替服務恢復。
+
 ## 1. 選擇流程
 
 | 主機現況 | 執行方式 |
 | --- | --- |
+| helmet-only-clothes-check 等特殊功能分支，需保留分支行為 | 暫不接入通用版；先完成專用 OTA 通道與分支整合 |
 | 已納管且已升級 v1.5.3 | 直接執行第 5 節驗收，不重跑安裝 |
 | 已有辨識程式與 config，但尚未接入 OTA | 從第 2 節開始 |
 | 已接入舊版 OTA，需要維護獨立 agent | 從第 2 節開始；有進行中作業先等待 |
@@ -181,6 +199,12 @@ journalctl --user -u facial-ota-poll.service -u facial_recognition.service --sin
 此時 setup.target_version 可保留首次接入版本；依 selected_build、更新紀錄與即時診斷判定目前版本。v1.5.3 發布成功不代表這項現場測試已通過。
 
 ## 6. 失敗或誤進安裝精靈
+
+### v1.5.2／v1.5.3 工具的 Git LFS 展開問題
+
+若首次接入失敗為 `Model integrity check failed`，且準備副本中的模型仍是約百餘 bytes 的 LFS 指標，可能是隔離全域 Git 設定後，暫存 repo 未設定本地 LFS filters。Git LFS 3.4.1 的 checkout 可能在這種情況回報未安裝但以 0 結束，不能只看退出碼。
+
+已在本機重現並加入修正：下載缺少模型前，僅在暫存 repo 執行 `git lfs install --local --skip-repo`，保留後續大小／SHA256 驗證。此修正尚未隨新 tag 發布；現場需使用經核對的修正工具維護獨立 agent，再人工 retry 原失敗版。不只重跑 setup、不刪失敗紀錄、不覆寫原程式模型，也不以全域 git lfs install 代替隔離 repo 設定。
 
 若執行原專案 `install.sh --ota-status` 卻出現 sudo、伺服器 IP 等安裝問題，先按 **Ctrl+C** 中止，不填設定、不按 Enter 繼續，改用第 5 節。
 
