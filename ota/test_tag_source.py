@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -235,9 +236,37 @@ class TagTests(unittest.TestCase):
         (app / source.FEATURE_MODEL).write_text("version https://git-lfs.github.com/spec/v1\noid sha256:" + item["sha256"] + "\nsize 5\n")
         with patch("ota.tag_source.git") as git, self.assertRaisesRegex(ValueError, "integrity"):
             source.materialize_models(app, manifest, self.agent, files)
-        self.assertEqual(2, git.call_count)
+        self.assertEqual(3, git.call_count)
         with self.assertRaises(ValueError):
             source.materialize_models(app, manifest, self.agent, files + ["models/missing.pt"])
+
+    @unittest.skipUnless(shutil.which("git-lfs"), "Git LFS required for the offline integration check")
+    def test_lfs_model_materializes_with_isolated_global_config(self):
+        app, files, manifest, _ = self.fixture()
+        item = manifest["models"][source.FEATURE_MODEL]
+        pointer = ("version https://git-lfs.github.com/spec/v1\noid sha256:" + item["sha256"] + "\nsize 5\n").encode()
+        (app / source.FEATURE_MODEL).write_bytes(pointer)
+        (app / ".gitattributes").write_text("*.pt filter=lfs diff=lfs merge=lfs -text\n")
+        source.git(app, self.config, "init", "--quiet")
+        source.git(app, self.config, "add", "--", ".gitattributes", source.FEATURE_MODEL)
+        source.git(app, self.config, "-c", "user.name=OTA fixture", "-c", "user.email=fixture@example.invalid",
+                   "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture")
+        cached = app / ".git/lfs/objects" / item["sha256"][:2] / item["sha256"][2:4] / item["sha256"]
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"model")
+        hooks = {p.name: p.read_bytes() for p in (app / ".git/hooks").glob("*") if p.is_file()}
+        real_git = source.git
+
+        def offline_git(directory, config, *args, **kwargs):
+            if "fetch" in args:
+                return ""  # Object already cached; this test never contacts GitHub.
+            return real_git(directory, config, *args, **kwargs)
+
+        with patch("ota.tag_source.git", side_effect=offline_git) as git:
+            source.materialize_models(app, manifest, self.agent, files)
+        self.assertEqual(b"model", (app / source.FEATURE_MODEL).read_bytes())
+        self.assertEqual(3, git.call_count)
+        self.assertEqual(hooks, {p.name: p.read_bytes() for p in (app / ".git/hooks").glob("*") if p.is_file()})
 
     def test_wheel_cache_checks_bytes_and_reuses_legacy_wheelhouse(self):
         app, _, manifest, _ = self.fixture()

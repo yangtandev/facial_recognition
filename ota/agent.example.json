@@ -17,6 +17,8 @@
   "python": "/usr/bin/python3",
   "health_port": 8765,
   "poll_seconds": 300,
+  "auto_retry_seconds": 900,
+  "auto_retry_limit": 3,
   "startup_timeout": 180,
   "stable_seconds": 60,
   "keep_releases": 2
