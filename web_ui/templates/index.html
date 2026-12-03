@@ -60,7 +60,8 @@
 				font-weight: bold;
 			}
 			input[type='text'],
-			input[type='number'] {
+			input[type='number'],
+			select {
 				width: 100%;
 				padding: 8px;
 				background: #2b2b2b;
@@ -189,6 +190,13 @@
 								name="Long_distance_mode"
 							/>啟用遠距服裝辨識 (Clothes Zoom)</label
 						>
+					</div>
+					<div class="form-group">
+						<label for="clothesGateMode">服裝通過條件</label>
+						<select id="clothesGateMode" name="Clothes_gate_mode" required>
+							<option value="helmet_and_vest">安全帽＋反光背心</option>
+							<option value="helmet_only">只需安全帽</option>
+						</select>
 					</div>
 					<div class="form-group">
 						<label>服裝通過有效時間 (秒)</label>
@@ -471,9 +479,12 @@
 					currentConfig.camera_voice_prefix || { 0: '攝影機1', 1: '攝影機2' };
 				currentConfig.Clothes_gate_hold_seconds =
 					currentConfig.Clothes_gate_hold_seconds ?? 2.0;
+				if (!['helmet_and_vest', 'helmet_only'].includes(currentConfig.Clothes_gate_mode)) {
+					currentConfig.Clothes_gate_mode = 'helmet_and_vest';
+				}
 
 				// Populate inputs
-				document.querySelectorAll('input').forEach((el) => {
+				document.querySelectorAll('input, select').forEach((el) => {
 					if (!el.name) return;
 					if (el.name.startsWith('Schedule.')) return; // Handle manually
 
@@ -481,6 +492,8 @@
 					if (el.type === 'checkbox') el.checked = val;
 					else el.value = val;
 				});
+				document.getElementById('clothesGateMode').disabled =
+					!document.querySelector('[name="Clothes_detection"]').checked;
 
 				// 向下相容：若 door 存的是完整 URL，自動擷取 IP 顯示
 				const doorInput = document.querySelector('[name="door"]');
@@ -550,7 +563,7 @@
 					const newConfig = JSON.parse(JSON.stringify(currentConfig));
 
 					// Update inputs
-					document.querySelectorAll('input').forEach((el) => {
+					document.querySelectorAll('input, select').forEach((el) => {
 						if (!el.name || el.name.startsWith('Schedule.')) return;
 						const val =
 							el.type === 'checkbox'
@@ -583,18 +596,27 @@
 					newConfig.Schedule.in_periods = periods;
 
 					// Post
-					await fetch('/api/config', {
+					const response = await fetch('/api/config', {
 						method: 'POST',
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify(newConfig),
 					});
+					const result = await response.json();
 
 					document.getElementById('loading').style.display = 'none';
+					if (!response.ok || !result.success) {
+						alert(result.message || '設定儲存失敗，請重試。');
+						return;
+					}
 
 					// Auto Soft Reload
 					alert('設定已儲存！\n系統將自動執行軟重啟以套用變更。');
 					restart(true);
 				});
+
+			document.querySelector('[name="Clothes_detection"]').addEventListener('change', (event) => {
+				document.getElementById('clothesGateMode').disabled = !event.target.checked;
+			});
 
 			async function restart(force = false) {
 				if (!force && !confirm('確定要軟重啟系統嗎？畫面將會閃爍。'))

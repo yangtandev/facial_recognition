@@ -61,6 +61,7 @@
       ]
     },
     "Clothes_detection": false,
+    "Clothes_gate_mode": "helmet_and_vest",
     "hazard_notice_enabled": false,
     "hazard_notice_seconds": 5,
     "Clothes_show": false,

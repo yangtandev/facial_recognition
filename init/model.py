@@ -27,10 +27,14 @@ from init.function import (
     prefixed_hint_voice,
     apply_clothes_gate_hold,
     clothes_gate_is_fresh,
+    clothes_requires_vest,
+    reset_clothes_gate,
     check_in_out_qrcode,
     check_in_out,
 )
 from init.mediapipe_handler import MediaPipeHandler
+from init.ppe import (HELMET_MIN_CONFIDENCE, camera_checks_clothes, clothes_target_continues,
+                      detect_person_ppe, face_matches_clothes_target, recognition_roi_bounds)
 
 
 @nb.jit
@@ -54,7 +58,6 @@ def cosine_similarity(vec1, vec2):
 # 載入設定檔
 with open(os.path.join(os.path.dirname(__file__), "../config.json"), "r", encoding="utf-8") as json_file:
     CONFIG = json.load(json_file)
-CAMERA = {0: "inCamera", 1: "outCamera"}
 CAM_NAME_MAP = {0: "入口", 1: "出口"}
 CLOTHES_INTERNAL_VEST_CLASS = 0
 CLOTHES_INTERNAL_HELMET_CLASS = 2
@@ -93,15 +96,10 @@ class Detector:
         self.last_face_time = 0
         self.last_no_face_log_time = 0
         self.frame_packet_id = 0
-        self.clothe_time = [0.0, 0.0, 0.0]
-        # Vest at distance is more prone to intermittent YOLO misses than helmet.
-        # Hold recent valid detections briefly so a standing user does not flicker out.
-        self.clothe_hold_seconds = [2.5, 0.0, 1.5]
+        self.last_clothes_observation = None
         self.last_clothes_hint_speak_time = 0.0
         self.clothes_hint_cooldown_seconds = 2.0
         self.last_clothes_gate_block_log_time = 0.0
-        # 初始化 MediaPipe 處理器
-        self.mp_handler = MediaPipeHandler()
 
         # [2026-02-04 Feature] QR Code Detector
         self.qr_detector = cv2.QRCodeDetector()
@@ -115,8 +113,8 @@ class Detector:
         # [2026-02-06 Fix] 若開啟 "Detection" (攔截)，即使 "Show" (顯示框) 關閉，也必須執行偵測，否則會因狀態全 False 而永久攔截
         clothes_show = CONFIG.get("Clothes_show", False)
         clothes_det = CONFIG.get("Clothes_detection", False)
-        self.do_clothes = (self.frame_num == 0 and (
-            clothes_show or clothes_det))
+        self.do_clothes = camera_checks_clothes(CONFIG, self.frame_num)
+        self.mp_handler = MediaPipeHandler(max_num_faces=2 if self.do_clothes else 1)
 
         LOGGER.info(
             f"[Detector Init] Frame: {self.frame_num}, Clothes_Show: {clothes_show}, Clothes_Det: {clothes_det} -> Do_Clothes: {self.do_clothes}")
@@ -158,13 +156,17 @@ class Detector:
         last_points = None
         last_time = 0
         last_detection_time = 0
+        previous_ppe_box = None
+        previous_ppe_frame = None
+        ppe_too_far = False
         dummy_input = tensor_test_img[0]
 
         while not self.stop_threads:
             now = time.time()
             if getattr(self.system, "health", None) is not None:
                 self.system.health.pulse(f"detector:{self.frame_num}")
-            if self.system.state.frame[self.frame_num] is not None:
+            source_frame = self.system.state.frame[self.frame_num]
+            if source_frame is not None:
                 detection_interval = max(
                     0.01, float(self.system.state.detection_interval))
                 if now - last_detection_time > detection_interval:
@@ -172,7 +174,7 @@ class Detector:
 
                     self.system.state.max_box[self.frame_num] = last_box
                     self.system.state.max_points[self.frame_num] = last_points
-                    new_frame = self.system.state.frame[self.frame_num].copy()
+                    new_frame = source_frame.copy()
 
                     # [2026-02-03 Fix] 執行衣著偵測
                     # 使用局部變數暫存結果，偵測完成後再一次性更新全域狀態，避免 Race Condition
@@ -196,110 +198,109 @@ class Detector:
 
                     is_entry_now = self._is_entry_active()
                     clothes_active = self.do_clothes and is_entry_now
+                    roi_x1, roi_x2 = recognition_roi_bounds(new_frame.shape[1], clothes_active=clothes_active)
+                    face_width = 0
+                    distance_face_box = None
+                    min_face_val = self.system.state.min_face[self.frame_num]
+
+                    if clothes_active and boxes is not None:
+                        central_faces = [i for i, face in enumerate(boxes)
+                                         if roi_x1 <= (face[0] + face[2]) / 2 < roi_x2]
+                        boxes = boxes[central_faces] if central_faces else None
+                        landmarks = landmarks[central_faces] if central_faces else None
 
                     if boxes is not None:
                         x1, y1, x2, y2 = map(int, boxes[0])
                         points = landmarks[0].copy()
-
-                        # 基礎過濾 (ROI/Size)
-                        w_source = new_frame.shape[1]
-
-                        roi_x1, roi_x2 = self._roi_bounds(w_source)
-
                         center_x = (x1 + x2) / 2
 
                         face_width = x2 - x1
-                        min_face_val = self.system.state.min_face[self.frame_num]
-
                         det_ratio = POTENTIAL_MISS_RATIO
 
-                        if center_x < roi_x1 or center_x > roi_x2 or face_width < (min_face_val * det_ratio):
+                        in_roi = roi_x1 <= center_x <= roi_x2
+                        if in_roi and len(boxes) == 1:
+                            distance_face_box = [x1, y1, x2, y2]
+                        if not in_roi or face_width < (min_face_val * det_ratio):
                             box = None
                             points = None  # 被過濾掉視為無效
                         else:
                             box = [x1, y1, x2, y2]
                             self.system.mp_detectors[self.frame_num] = self.mp_handler
                             self.last_face_time = time.time()
-                    else:
-                        # No boxes found
-                        face_width = 0
-
-                    if box is None:
-                        # Ensure face_width is initialized if boxes was None
-                        if 'face_width' not in locals():
-                            face_width = 0
-
-                    # 2. 執行衣著偵測。未達臉辨距離時只提示靠近，不顯示 PPE 通過狀態。
-                    face_ready_for_clothes = (
-                        box is not None and
-                        face_width >= self.system.state.min_face[self.frame_num]
-                    )
-                    keep_gate_by_hold = (
-                        clothes_active and
-                        clothes_gate_is_fresh(self.system, now)
-                    )
-                    should_detect_clothes = (
-                        clothes_active and
-                        face_ready_for_clothes
-                    )
-                    current_clothes_detections = []
-                    # [2026-02-12 Feature] Store detailed JSON log
+                    # The PPE model locates the person independently of the face result.
+                    clothes_gate_required = self._clothes_gate_required()
                     current_clothes_details = {}
-
-                    if should_detect_clothes:
-                        local_clothes_state = [False, False, False]
+                    ppe_box = previous_ppe_box
+                    if self.do_clothes:
+                        if not clothes_active:
+                            reset_clothes_gate(self.system)
+                            ppe_box = previous_ppe_box = previous_ppe_frame = None
+                            ppe_too_far = False
                         self.system.state.clothes_display_suppressed[self.frame_num] = False
-                        self.mask_frame, x_offset = self.apply_mask(new_frame)
-                        try:
-                            # 傳入 points (可能為 None，若無人臉或被過濾)
-                            # [2026-02-12 Fix] Updated signature to return details
-                            current_clothes_detections, current_clothes_details = self.clothes_detector(
-                                x_offset,
-                                local_clothes_state,
-                                landmarks=points,
-                                target_face_box=box,
-                                enable_zoom=clothes_long_distance
-                            )
-                        except Exception as e:
-                            LOGGER.error(f"衣著偵測失敗: {e}")
+                        if clothes_active and source_frame is not previous_ppe_frame:
+                            previous_ppe_frame = source_frame
+                            ppe_box = None
+                            try:
+                                model = getattr(self.system, "model_clothes", None)
+                                if model is not None:
+                                    ppe_box, observed_clothes, current_clothes_details = detect_person_ppe(
+                                        model, new_frame, CONFIG, min_face=min_face_val,
+                                        face_box=distance_face_box, enable_zoom=clothes_long_distance)
+                            except Exception as e:
+                                LOGGER.error(f"衣著偵測失敗: {e}")
+                            same_target = clothes_target_continues(previous_ppe_box, ppe_box)
+                            ppe_too_far = current_clothes_details.get("too_far", False)
+                            if not same_target or ppe_too_far:
+                                reset_clothes_gate(self.system)
+                            previous_ppe_box = ppe_box
+                            if ppe_box is not None and not ppe_too_far:
+                                face_conflicts = boxes is not None and (
+                                    len(boxes) > 1 or (
+                                        box is not None and not face_matches_clothes_target(box, ppe_box)))
+                                if clothes_gate_required and face_conflicts:
+                                    # Show the PPE observation, but don't authorize a different face.
+                                    reset_clothes_gate(self.system)
+                                    self.system.state.clothes = observed_clothes
+                                else:
+                                    absence = current_clothes_details.get("absence", {})
+                                    missing_helmet = absence.get("helmet", 0) > 0 and not observed_clothes[2]
+                                    missing_vest = (clothes_requires_vest(CONFIG)
+                                                    and absence.get("vest", 0) > 0 and not observed_clothes[0])
+                                    apply_clothes_gate_hold(
+                                        self.system, observed_clothes,
+                                        retain=same_target and not (missing_helmet or missing_vest))
 
-                        now_t = time.time()
-                        if face_ready_for_clothes:
-                            for i in range(3):
-                                if not local_clothes_state[i]:
-                                    if (now_t - self.clothe_time[i]) < self.clothe_hold_seconds[i]:
-                                        local_clothes_state[i] = True
-                            apply_clothes_gate_hold(
-                                self.system, local_clothes_state, now_t)
-                    else:
-                        if self.do_clothes:
-                            if keep_gate_by_hold:
-                                apply_clothes_gate_hold(
-                                    self.system, [False, False, False], now)
-                            else:
-                                self.system.state.clothes = [
-                                    False, False, False]
-                                self.system.state.clothes_gate_pass = False
-                                self.system.state.clothes_gate_time = 0.0
-                            self.system.state.clothes_display_suppressed[self.frame_num] = False
+                    if self.do_clothes:
+                        gate_valid = clothes_gate_is_fresh(self.system)
+                        observation = (*self.system.state.clothes, gate_valid)
+                        if observation != self.last_clothes_observation:
+                            LOGGER.info(
+                                f"[PPE observation] mode={CONFIG.get('Clothes_gate_mode', 'helmet_and_vest')} "
+                                f"vest={observation[0]} helmet={observation[2]} "
+                                f"helmet_conf={current_clothes_details.get('helmet', {}).get('conf')} "
+                                f"helmet_source={current_clothes_details.get('helmet', {}).get('source')} "
+                                f"helmet_box={current_clothes_details.get('helmet', {}).get('box')} person_box={ppe_box} "
+                                f"vest_conf={current_clothes_details.get('vest', {}).get('conf')} "
+                                f"contradictions={current_clothes_details.get('contradictions', [])} "
+                                f"absence={current_clothes_details.get('absence', {})} "
+                                f"gate_valid={gate_valid}")
+                            self.last_clothes_observation = observation
 
                     # 3. QR Code (省略，保持原位)
                     if CONFIG.get("qrcode_mode", False) and (now - self.last_qr_scan_time > self.qr_scan_interval):
                         # ... (QR Code logic unchanged) ...
                         pass
 
-                    clothes_gate_required = self._clothes_gate_required()
-                    clothes_gate_pass = clothes_gate_is_fresh(self.system, now)
+                    clothes_gate_pass = clothes_gate_is_fresh(self.system)
+                    face_too_small_for_recognition = (
+                        ppe_too_far or (ppe_box is not None and
+                                       (box is None or face_width < min_face_val)))
 
-                    # 鐵則：服裝辨識開啟後，未同時通過安全帽+背心，不產生臉辨資料。
-                    if clothes_gate_required and not clothes_gate_pass:
-                        face_too_small_for_recognition = (
-                            box is not None and
-                            face_width < self.system.state.min_face[self.frame_num]
-                        )
+                    # 服裝辨識開啟後，未通過設定的 PPE 條件，不產生臉辨資料。
+                    if clothes_gate_required and (not clothes_gate_pass or face_too_small_for_recognition):
                         if now - self.last_clothes_gate_block_log_time >= 1.0:
                             gate_time = getattr(self.system.state, "clothes_gate_time", 0.0)
-                            gate_age = now - gate_time if gate_time else None
+                            gate_age = time.time() - gate_time if gate_time else None
                             LOGGER.info(
                                 f"[服裝Gate阻擋] frame={self.frame_num} clothes={self.system.state.clothes} "
                                 f"gate_pass={getattr(self.system.state, 'clothes_gate_pass', False)} gate_age={gate_age} "
@@ -349,6 +350,9 @@ class Detector:
                             "frame_id": self.frame_packet_id,
                             "captured_at": datetime.now(self.TIMEZONE).isoformat(),
                             "shape": list(new_frame.shape),
+                            "clothes_active": clothes_active,
+                            "clothes_gate_token": (self.system.state.clothes_gate_token
+                                                   if clothes_gate_required else None),
                         }
                         self.system.state.frame_data[self.frame_num] = (
                             new_frame, g_status, box, points, legacy_face_zoom_flag, packet_meta)
@@ -370,6 +374,13 @@ class Detector:
                     last_box = box
                     last_points = points
                     last_time = time.time()
+
+            elif previous_ppe_frame is not None:
+                reset_clothes_gate(self.system)
+                previous_ppe_box = None
+                previous_ppe_frame = None
+                ppe_too_far = False
+                self.system.state.frame_data[self.frame_num] = None
 
             time.sleep(0.01)
 
@@ -461,7 +472,7 @@ class Detector:
             return frame[y1:y2, x1:x2], x1, y1
         return None, 0, 0
 
-    def clothes_detector(self, x_offset, state_buffer, landmarks=None, target_face_box=None, enable_zoom=False):
+    def clothes_detector(self, x_offset, state_buffer, landmarks=None, target_face_box=None, enable_zoom=False, *, frame=None):
         """
         [2026-03] Simplified PPE Detection (Presence-based)
         Ensures the detected PPE is worn by the target person via spatial overlap.
@@ -472,7 +483,7 @@ class Detector:
             if not hasattr(self.system, 'model_clothes') or self.system.model_clothes is None:
                 return [], {}
 
-        full_frame = self.system.state.frame[self.frame_num]
+        full_frame = frame if frame is not None else self.system.state.frame[self.frame_num]
         if full_frame is None:
             return [], {}
 
@@ -480,13 +491,73 @@ class Detector:
         details = {
             "helmet": {"detected": False, "crop_img": None, "crop_boxes": [], "fallback_box": None},
             "vest": {"detected": False, "crop_img": None, "crop_boxes": [], "fallback_box": None},
+            "contradictions": [],
+            "absence": {},
             "zoom_enabled": bool(enable_zoom)
         }
-        roi_x1, roi_x2 = self._roi_bounds(full_frame.shape[1])
+        roi_x1, roi_x2 = recognition_roi_bounds(full_frame.shape[1], clothes_active=True)
 
         fallback_cache = {}
         helmet_model_cls = clothes_model_helmet_class()
-        vest_model_cls = clothes_model_vest_class()
+        vest_model_cls = clothes_model_vest_class() if clothes_requires_vest(CONFIG) else None
+        helmet_min_conf = HELMET_MIN_CONFIDENCE
+        vest_min_conf = 0.25
+        class_names = self.system.model_clothes.names
+        normalized_names = {index: ''.join(c for c in name.casefold() if c.isalnum())
+                            for index, name in class_names.items()}
+        absent_labels = {
+            "no" + normalized_names[cls]: kind
+            for cls, kind in ((helmet_model_cls, "helmet"), (vest_model_cls, "vest"))
+            if cls in normalized_names
+        }
+
+        def infer_clothes(image, offset_x, offset_y, confidence, **options):
+            result = self.system.model_clothes(
+                source=image, iou=0.45, conf=confidence, verbose=False, **options)[0]
+            if target_face_box is None:
+                return result
+            fx1, fy1, fx2, fy2 = target_face_box
+            width, height = fx2 - fx1, fy2 - fy1
+            for det in result.boxes:
+                kind = absent_labels.get(normalized_names.get(int(det.cls)))
+                score = float(det.conf[0])
+                if kind is None or score < 0.50:
+                    continue
+                x1, y1, x2, y2 = det.xyxy[0].cpu().numpy()
+                cx, cy = (x1 + x2) / 2 + offset_x, (y1 + y2) / 2 + offset_y
+                if kind == "helmet":
+                    on_target = fx1 <= cx <= fx2 and fy1 - height / 2 <= cy <= fy2
+                else:
+                    on_target = (fx1 - width / 2 <= cx <= fx2 + width / 2
+                                 and fy2 <= cy <= fy2 + height * 2)
+                if on_target:
+                    details["absence"][kind] = max(score, details["absence"].get(kind, 0))
+            return result
+
+        def contradicted_by_absence(candidate, boxes):
+            # Compare predictions from the same inference, in the same coordinates.
+            # Models without a matching no-<PPE> class keep their existing behavior.
+            label = normalized_names.get(int(candidate.cls), "")
+            absent_classes = {index for index, name in normalized_names.items()
+                              if label and name == "no" + label}
+            if not absent_classes:
+                return False
+            positive_conf = float(candidate.conf[0])
+            x1, y1, x2, y2 = candidate.xyxy[0].cpu().numpy()
+            area = max(0, x2 - x1) * max(0, y2 - y1)
+            if area <= 0:
+                return True
+            for other in boxes:
+                if int(other.cls) not in absent_classes or float(other.conf[0]) < positive_conf:
+                    continue
+                ox1, oy1, ox2, oy2 = other.xyxy[0].cpu().numpy()
+                overlap = max(0, min(x2, ox2) - max(x1, ox1)) * max(0, min(y2, oy2) - max(y1, oy1))
+                if overlap >= area * 0.5:
+                    details["contradictions"].append({
+                        "positive": class_names[int(candidate.cls)], "positive_conf": positive_conf,
+                        "absent": class_names[int(other.cls)], "absent_conf": float(other.conf[0])})
+                    return True
+            return False
 
         def clamp_box(box):
             h, w = full_frame.shape[:2]
@@ -507,6 +578,9 @@ class Detector:
             face_h = max(1, fy2 - fy1)
             face_cx = (fx1 + fx2) / 2
 
+            if region == "target_head":
+                return clamp_box([fx1 - face_w * 0.9, fy1 - face_h * 1.5,
+                                  fx2 + face_w * 0.9, fy2 + face_h * 0.5])
             if region == "target_upper":
                 return clamp_box([face_cx - face_w * 1.6, fy1, face_cx + face_w * 1.6, frame_h])
             if region == "target_torso":
@@ -532,12 +606,12 @@ class Detector:
                     fallback_cache[region] = (None, 0, 0)
                     return fallback_cache[region]
 
-                details["vest"].setdefault("fallback_crops", []).append({
+                kind = "helmet" if region == "target_head" else "vest"
+                details[kind].setdefault("fallback_crops", []).append({
                     "region": region,
                     "box": [x1, y1, x2, y2]
                 })
-                result = (self.system.model_clothes(
-                    source=crop, imgsz=640, iou=0.45, conf=0.01, verbose=False)[0], x1, y1)
+                result = (infer_clothes(crop, x1, y1, 0.01, imgsz=640), x1, y1)
                 fallback_cache[region] = result
                 return result
 
@@ -608,8 +682,7 @@ class Detector:
                     })
 
             fallback_conf = 0.08 if enable_zoom and region.startswith("body") else 0.12
-            result = (self.system.model_clothes(
-                source=mask_frame, iou=0.45, conf=fallback_conf, verbose=False)[0], mx_offset, y_offset)
+            result = (infer_clothes(mask_frame, mx_offset, y_offset, fallback_conf), mx_offset, y_offset)
             fallback_cache[region] = result
             return result
 
@@ -627,7 +700,7 @@ class Detector:
 
             return True, ""
 
-        def is_helmet_valid(bx1, by1, bx2, by2, det_conf=0.0):
+        def is_helmet_valid(bx1, by1, bx2, by2):
             roi_valid, roi_reason = is_box_roi_valid(
                 bx1, by1, bx2, by2, require_margin=(target_face_box is None))
             if not roi_valid:
@@ -650,21 +723,18 @@ class Detector:
 
             horizontal_aligned = abs(face_cx - helmet_cx) < face_w * 2.0
             not_too_high = by2 >= (fy1 - face_h * 0.3)
-            above_chin = by1 < fy2
+            ends_on_upper_face = by2 <= fy1 + face_h / 3
             width_ratio_ok = (helmet_w >= face_w *
                               0.4) and (helmet_w <= face_w * 2.5)
 
-            # [2026-03-10 Fix] Above-face ratio: what fraction of the helmet bbox is ABOVE fy1?
-            # Conf-dependent threshold: high conf real helmets (>=0.5) get lenient check,
-            # low conf potential FPs get strict check.
-            above_face_px = max(0, fy1 - by1)
+            # Reject detections that cover the lower face, even with a high score.
+            above_face_px = max(0, min(fy1, by2) - by1)
             above_face_ratio = above_face_px / helmet_h if helmet_h > 0 else 0
-            ratio_threshold = 0.25 if det_conf >= 0.5 else 0.35
-            helmet_above_face = above_face_ratio >= ratio_threshold
+            helmet_above_face = above_face_ratio >= 0.25
 
-            if not (horizontal_aligned and not_too_high and above_chin and width_ratio_ok and helmet_above_face):
-                return False, (f"Reject: horiz={horizontal_aligned}, not_too_high={not_too_high}, above_chin={above_chin}, "
-                               f"width_ratio={helmet_w/face_w:.2f}x, above_face_ratio={above_face_ratio:.2f}(thr={ratio_threshold}) | "
+            if not (horizontal_aligned and not_too_high and ends_on_upper_face and width_ratio_ok and helmet_above_face):
+                return False, (f"Reject: horiz={horizontal_aligned}, not_too_high={not_too_high}, ends_on_upper_face={ends_on_upper_face}, "
+                               f"width_ratio={helmet_w/face_w:.2f}x, above_face_ratio={above_face_ratio:.2f} | "
                                f"face_cx={face_cx:.0f}, helmet_cx={helmet_cx:.0f} | "
                                f"hy1,hy2={by1},{by2} fy1,fy2={fy1},{fy2} face_h={face_h}")
 
@@ -724,36 +794,45 @@ class Detector:
                 full_frame, mesh_results[0].landmark)
             if head_crop is not None and head_crop.size > 0:
                 details["helmet"]["crop_img"] = head_crop
-                h_results = self.system.model_clothes(
-                    source=head_crop, iou=0.45, conf=0.15, verbose=False)[0]
+                h_results = infer_clothes(head_crop, cx, cy, helmet_min_conf)
                 for det in h_results.boxes:
                     if int(det.cls) == helmet_model_cls:
                         det_conf = float(det.conf[0])
+                        if det_conf < helmet_min_conf:
+                            continue
+                        if contradicted_by_absence(det, h_results.boxes):
+                            continue
                         rx1, ry1, rx2, ry2 = det.xyxy[0].cpu(
                         ).numpy().astype(int)
                         gx1, gy1, gx2, gy2 = rx1 + cx, ry1 + cy, rx2 + cx, ry2 + cy
 
-                        valid, reason = is_helmet_valid(
-                            gx1, gy1, gx2, gy2, det_conf=det_conf)
+                        valid, reason = is_helmet_valid(gx1, gy1, gx2, gy2)
                         details["helmet"]["crop_boxes"].append(
                             [rx1, ry1, rx2, ry2])
                         details["helmet"]["conf"] = det_conf
 
                         if valid:
                             details["helmet"]["detected"] = True
+                            details["helmet"]["source"] = "head_crop"
                             detections.append((CLOTHES_INTERNAL_HELMET_CLASS, [gx1, gy1, gx2, gy2]))
                             helmet_found = True
                             break
 
         # 1.2 Fallback YOLO + Spatial Overlap
-        if not helmet_found:
+        helmet_fallbacks = ("target_head", "full") if enable_zoom and target_face_box is not None else ("full",)
+        for region in helmet_fallbacks:
+            if helmet_found:
+                break
             fallback_results, fallback_offset, fallback_y_offset = get_fallback_results(
-                "full")
-            helmet_min_conf = 0.12 if enable_zoom else 0.20
+                region)
+            if fallback_results is None:
+                continue
             for det in fallback_results.boxes:
                 if int(det.cls) == helmet_model_cls:
                     det_conf = float(det.conf[0])
                     if det_conf < helmet_min_conf:
+                        continue
+                    if contradicted_by_absence(det, fallback_results.boxes):
                         continue
                     rx1, ry1, rx2, ry2 = det.xyxy[0].cpu().numpy().astype(int)
                     gx1 = rx1 + fallback_offset
@@ -761,126 +840,146 @@ class Detector:
                     gx2 = rx2 + fallback_offset
                     gy2 = ry2 + fallback_y_offset
 
-                    valid, reason = is_helmet_valid(
-                        gx1, gy1, gx2, gy2, det_conf=det_conf)
+                    valid, reason = is_helmet_valid(gx1, gy1, gx2, gy2)
 
                     if valid:
                         details["helmet"]["detected"] = True
+                        details["helmet"]["source"] = "target_head" if region == "target_head" else "central_crop"
                         details["helmet"]["fallback_box"] = [
                             gx1, gy1, gx2, gy2]
                         details["helmet"]["conf"] = det_conf
                         detections.append((CLOTHES_INTERNAL_HELMET_CLASS, [gx1, gy1, gx2, gy2]))
+                        helmet_found = True
                         break
 
-        vest_found = False
+        if detections:
+            details["helmet"]["box"] = detections[0][1]
 
-        # 2.1 Precision Crop
-        rgb_frame = cv2.cvtColor(full_frame, cv2.COLOR_BGR2RGB)
-        pose_res = self.mp_handler.detect_pose(rgb_frame)
-        if pose_res.pose_landmarks:
-            lm = pose_res.pose_landmarks.landmark
-            h, w = full_frame.shape[:2]
-            nose_x = int(lm[0].x * w)
+        if clothes_requires_vest(CONFIG):
+            vest_found = False
 
-            # Verify the pose is for the target person (nose aligns with face box)
-            pose_is_target = True
-            if target_face_box is not None:
-                fx1, fy1, fx2, fy2 = target_face_box
-                pose_is_target = fx1 <= nose_x <= fx2
+            # 2.1 Precision Crop
+            rgb_frame = cv2.cvtColor(full_frame, cv2.COLOR_BGR2RGB)
+            pose_res = self.mp_handler.detect_pose(rgb_frame)
+            if pose_res.pose_landmarks:
+                lm = pose_res.pose_landmarks.landmark
+                h, w = full_frame.shape[:2]
+                nose_x = int(lm[0].x * w)
 
-            if pose_is_target:
-                self._last_pose_lm = lm  # Store for shoulder check in is_vest_valid
-                body_crop, cx, cy = self._crop_body_pose(
-                    full_frame, pose_res.pose_landmarks)
-            else:
-                self._last_pose_lm = None
-                body_crop = None
+                # Verify the pose is for the target person (nose aligns with face box)
+                pose_is_target = True
+                if target_face_box is not None:
+                    fx1, fy1, fx2, fy2 = target_face_box
+                    pose_is_target = fx1 <= nose_x <= fx2
 
-            if body_crop is not None and body_crop.size > 0:
-                details["vest"]["crop_img"] = body_crop
-                v_results = self.system.model_clothes(
-                    source=body_crop, iou=0.45, conf=0.05, verbose=False)[0]
-                for det in v_results.boxes:
-                    if int(det.cls) == vest_model_cls:
-                        rx1, ry1, rx2, ry2 = det.xyxy[0].cpu(
-                        ).numpy().astype(int)
-                        gx1, gy1, gx2, gy2 = rx1 + cx, ry1 + cy, rx2 + cx, ry2 + cy
+                if pose_is_target:
+                    self._last_pose_lm = lm  # Store for shoulder check in is_vest_valid
+                    body_crop, cx, cy = self._crop_body_pose(
+                        full_frame, pose_res.pose_landmarks)
+                else:
+                    self._last_pose_lm = None
+                    body_crop = None
 
-                        valid, reason = is_vest_valid(
-                            gx1, gy1, gx2, gy2, source="crop")
-                        details["vest"]["crop_boxes"].append(
-                            [rx1, ry1, rx2, ry2])
+                if body_crop is not None and body_crop.size > 0:
+                    details["vest"]["crop_img"] = body_crop
+                    v_results = infer_clothes(body_crop, cx, cy, vest_min_conf)
+                    for det in v_results.boxes:
+                        if int(det.cls) == vest_model_cls:
+                            det_conf = float(det.conf[0])
+                            if det_conf < vest_min_conf:
+                                continue
+                            if contradicted_by_absence(det, v_results.boxes):
+                                continue
+                            rx1, ry1, rx2, ry2 = det.xyxy[0].cpu(
+                            ).numpy().astype(int)
+                            gx1, gy1, gx2, gy2 = rx1 + cx, ry1 + cy, rx2 + cx, ry2 + cy
 
-                        if valid:
-                            details["vest"]["detected"] = True
-                            detections.append((CLOTHES_INTERNAL_VEST_CLASS, [gx1, gy1, gx2, gy2]))
-                            vest_found = True
-                            break
+                            valid, reason = is_vest_valid(
+                                gx1, gy1, gx2, gy2, source="crop")
+                            details["vest"]["crop_boxes"].append(
+                                [rx1, ry1, rx2, ry2])
 
-        # 2.2 Fallback YOLO + Spatial Overlap
-        if not vest_found:
-            if enable_zoom:
-                fallback_regions = [
-                    "target_torso",
-                    "target_upper",
-                    "target_dynamic",
-                    "body_dynamic_high",
-                    "body_dynamic",
-                    "body_dynamic_low",
-                    "body_fixed_high",
-                    "body_fixed",
-                    "body_fixed_low",
-                    "full",
-                ]
-                if target_face_box is None:
+                            if valid:
+                                details["vest"]["detected"] = True
+                                details["vest"]["conf"] = det_conf
+                                detections.append((CLOTHES_INTERNAL_VEST_CLASS, [gx1, gy1, gx2, gy2]))
+                                vest_found = True
+                                break
+
+            # 2.2 Fallback YOLO + Spatial Overlap
+            if not vest_found:
+                if enable_zoom:
                     fallback_regions = [
+                        "target_torso",
+                        "target_upper",
+                        "target_dynamic",
+                        "body_dynamic_high",
+                        "body_dynamic",
+                        "body_dynamic_low",
                         "body_fixed_high",
                         "body_fixed",
                         "body_fixed_low",
                         "full",
                     ]
-            else:
-                fallback_regions = [
-                    "target_torso",
-                    "target_upper",
-                    "target_dynamic",
-                    "body",
-                ]
+                    if target_face_box is None:
+                        fallback_regions = [
+                            "body_fixed_high",
+                            "body_fixed",
+                            "body_fixed_low",
+                            "full",
+                        ]
+                else:
+                    fallback_regions = [
+                        "target_torso",
+                        "target_upper",
+                        "target_dynamic",
+                        "body",
+                    ]
 
-            best_vest = None
-            for fallback_region in fallback_regions:
-                fallback_results, fallback_offset, fallback_y_offset = get_fallback_results(
-                    fallback_region)
-                if fallback_results is None:
-                    continue
-                for det in fallback_results.boxes:
-                    if int(det.cls) == vest_model_cls:
-                        det_conf = float(det.conf[0])
-                        if det_conf < 0.25:
-                            continue
-                        rx1, ry1, rx2, ry2 = det.xyxy[0].cpu().numpy().astype(int)
-                        gx1 = rx1 + fallback_offset
-                        gy1 = ry1 + fallback_y_offset
-                        gx2 = rx2 + fallback_offset
-                        gy2 = ry2 + fallback_y_offset
+                best_vest = None
+                for fallback_region in fallback_regions:
+                    fallback_results, fallback_offset, fallback_y_offset = get_fallback_results(
+                        fallback_region)
+                    if fallback_results is None:
+                        continue
+                    for det in fallback_results.boxes:
+                        if int(det.cls) == vest_model_cls:
+                            det_conf = float(det.conf[0])
+                            if det_conf < vest_min_conf:
+                                continue
+                            if contradicted_by_absence(det, fallback_results.boxes):
+                                continue
+                            rx1, ry1, rx2, ry2 = det.xyxy[0].cpu().numpy().astype(int)
+                            gx1 = rx1 + fallback_offset
+                            gy1 = ry1 + fallback_y_offset
+                            gx2 = rx2 + fallback_offset
+                            gy2 = ry2 + fallback_y_offset
 
-                        valid, reason = is_vest_valid(
-                            gx1, gy1, gx2, gy2, source=f"fallback:{fallback_region}")
+                            valid, reason = is_vest_valid(
+                                gx1, gy1, gx2, gy2, source=f"fallback:{fallback_region}")
 
-                        if valid:
-                            if best_vest is None or det_conf > best_vest["conf"]:
-                                best_vest = {
-                                    "box": [gx1, gy1, gx2, gy2],
-                                    "conf": det_conf,
-                                    "region": fallback_region,
-                                }
-            if best_vest is not None:
-                details["vest"]["detected"] = True
-                details["vest"]["fallback_box"] = best_vest["box"]
-                details["vest"]["fallback_region"] = best_vest["region"]
-                details["vest"]["conf"] = best_vest["conf"]
-                detections.append((CLOTHES_INTERNAL_VEST_CLASS, best_vest["box"]))
-                vest_found = True
+                            if valid:
+                                if best_vest is None or det_conf > best_vest["conf"]:
+                                    best_vest = {
+                                        "box": [gx1, gy1, gx2, gy2],
+                                        "conf": det_conf,
+                                        "region": fallback_region,
+                                    }
+                if best_vest is not None:
+                    details["vest"]["detected"] = True
+                    details["vest"]["fallback_box"] = best_vest["box"]
+                    details["vest"]["fallback_region"] = best_vest["region"]
+                    details["vest"]["conf"] = best_vest["conf"]
+                    detections.append((CLOTHES_INTERNAL_VEST_CLASS, best_vest["box"]))
+                    vest_found = True
+
+        # Strong absence on the target can also contradict a different crop.
+        for kind, cls in (("helmet", CLOTHES_INTERNAL_HELMET_CLASS), ("vest", CLOTHES_INTERNAL_VEST_CLASS)):
+            result = details[kind]
+            absent_confidence = details["absence"].get(kind, 0)
+            if result["detected"] and absent_confidence >= result["conf"]:
+                result["detected"] = False
+                detections = [(label, box) for label, box in detections if label != cls]
 
         # Update State
         if details["helmet"]["detected"]:
@@ -888,14 +987,12 @@ class Detector:
                 state_buffer[2] = True
             else:
                 self.system.state.clothes[2] = True
-            self.clothe_time[2] = time.time()
 
         if details["vest"]["detected"]:
             if state_buffer is not None:
                 state_buffer[0] = True
             else:
                 self.system.state.clothes[0] = True
-            self.clothe_time[0] = time.time()
 
         return detections, details
 
@@ -928,47 +1025,10 @@ class Detector:
 
         return has_vest, has_helmet
 
-    def _roi_bounds(self, width):
-        ratio = 0.35
-        if CONFIG[CAMERA[self.frame_num]]["close"]:
-            ratio = 0.5
-
-        center = width // 2
-        half_w = int(width * ratio / 2)
-        return max(0, center - half_w), min(width, center + half_w)
-
     def apply_mask(self, frame):
-        """
-        對輸入圖像應用水平遮罩（只保留中間區域）。
-        [2026-02-06 Fix] 改用 35% 比例以對齊 UI 視覺遮罩，排除路人干擾。
-
-        Parameters:
-        frame (np.ndarray): 原始 BGR 圖像
-
-        Returns:
-        masked_frame (np.ndarray): 遮罩後的圖像區域
-        X_offset (int): 遮罩區域的水平偏移量
-        """
-        # 遮罩處理，保留畫面中間的區域進行臉部偵測
-        height, width, _ = frame.shape
-        mask = np.zeros_like(frame)
-
-        x1, x2 = self._roi_bounds(width)
-
-        # 產生白色矩形遮罩
-        cv2.rectangle(
-            mask,
-            (x1, 0),
-            (x2, height),
-            (255, 255, 255), -1
-        )
-
-        # 套用遮罩後回傳遮罩區域與偏移量
-        masked_frame = cv2.bitwise_and(frame, mask)
-        # 裁切出有效區域 (減少 YOLO 運算量)
-        masked_frame = masked_frame[0:, x1:x2]
-
-        return masked_frame, x1
+        """Return the central PPE crop and its horizontal offset."""
+        x1, x2 = recognition_roi_bounds(frame.shape[1], clothes_active=True)
+        return frame[:, x1:x2], x1
 
     def equalize(self, img):
         """
@@ -1382,7 +1442,7 @@ class Comparison:
             f"seen={int(state.get('seen_count', 0))}, elapsed={elapsed:.2f}s")
         return False
 
-    def check_face_quality(self, box, points, frame_w, frame_h, gaze_status):
+    def check_face_quality(self, box, points, frame_w, frame_h, gaze_status, *, clothes_active=False):
         """
         評估人臉品質並計算懲罰係數。
 
@@ -1394,9 +1454,10 @@ class Comparison:
         # 1. 畫面置中檢查 (Center Alignment) - UI 需求
         # ---------------------------------------------------------
         face_center_x = (box[0] + box[2]) / 2
-        frame_center_x = frame_w / 2
+        roi_left, roi_right = recognition_roi_bounds(frame_w, clothes_active=clothes_active)
+        frame_center_x = (roi_left + roi_right) / 2
         offset = abs(face_center_x - frame_center_x)
-        limit_offset = frame_w * 0.15  # 允許偏離 15%
+        limit_offset = (roi_right - roi_left) / 2
         margin = 5
         face_w = max(10, box[2] - box[0])
         face_h = max(10, box[3] - box[1])
@@ -1734,11 +1795,6 @@ class Comparison:
                     self._clear_recognition_state()
                 continue  # 如果沒資料 (例如 Detector 阻斷中)，就繼續睡，別動 Hint！
 
-            # 鐵則：服裝辨識開啟後，服裝未通過前不進入臉辨。
-            if self._clothes_gate_required() and not self._clothes_gate_is_fresh():
-                self._clear_recognition_state()
-                continue
-
             # [2026-02-10 Fix] Move hint clearing logic AFTER data check
             # This prevents Race Condition where Comparison clears the hint while Detector is blocking.
             # 清除過期的 UI 提示
@@ -1750,6 +1806,13 @@ class Comparison:
             else:
                 _frame, _gaze_status, _box, _points, _legacy_face_zoom_flag = data_package
                 _packet_meta = {}
+
+            gate_token = _packet_meta.get("clothes_gate_token")
+            if self._clothes_gate_required() and (
+                gate_token is None or not clothes_gate_is_fresh(self.system, token=gate_token)
+            ):
+                self._clear_recognition_state()
+                continue
 
             # 使用解包出來的 frame，而不是去讀可能已經被覆蓋的 system.state.frame_mtcnn
             # 為了相容其他可能讀取這欄位的地方(如UI?)
@@ -1872,7 +1935,8 @@ class Comparison:
 
             # 檢查人臉品質 (同步版)
             quality_score, quality_msg, quality_metrics = self.check_face_quality(
-                _box, _points, frame_w, frame_h, _gaze_status)
+                _box, _points, frame_w, frame_h, _gaze_status,
+                clothes_active=_packet_meta.get("clothes_active", False))
             quality_metrics["low_light"] = low_light_metrics
             quality_metrics["low_light_enhanced"] = low_light_enhanced
 
@@ -2331,17 +2395,19 @@ class Comparison:
                         self.system.state.success_snapshot[self.frame_num] = None
                         self.system.state.success_metadata[self.frame_num] = None
                         continue
-                    self.system.state.success_snapshot[self.frame_num] = (
-                        frame_curr.copy(), success_meta)
-
-                    self._update_display_state(predicted_id)
-
                     # 辨識成功，播放音效與打卡
                     # [2026-01-08 Refactor] 統一使用新的打卡邏輯
                     # 傳入 check_in_out 進行防抖與方向判斷
                     # [2026-01-20 Fix] 傳入 confidence 供日誌記錄
-                    check_in_out(self.system, staff_name, predicted_id,
-                                 self.frame_num, self.system.n_camera < 2, confidence)
+                    result = check_in_out(self.system, staff_name, predicted_id,
+                                          self.frame_num, self.system.n_camera < 2, confidence,
+                                          clothes_gate_token=gate_token)
+                    if result is None:
+                        self._clear_recognition_state()
+                        continue
+                    self.system.state.success_snapshot[self.frame_num] = (
+                        frame_curr.copy(), success_meta)
+                    self._update_display_state(predicted_id)
                     self.last_success_audio_time = now
                     self.last_api_trigger_time[predicted_id] = now
 

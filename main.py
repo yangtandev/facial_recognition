@@ -12,6 +12,8 @@ from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import QLibraryInfo, QTimer, QSocketNotifier
 from init.function import *
 from init.hazard_notice import HazardNoticeState
+from init.ppe import (camera_checks_clothes, clothes_person_class, recognition_roi_bounds,
+                      required_clothes_classes)
 from init.model import Detector, Comparison
 import init.model  # [2026-02-06 Fix] Import module for config syncing
 from init.camera import VideoCapture
@@ -105,16 +107,13 @@ class CameraSystem:
         self.camera = VideoCapture(ip, config_data=config_data)
         self.frame_num = frame_num
         self.stop_threads = False
-        self.image = cv2.imread(os.path.join(
-            os.path.dirname(__file__), "other/mask.png"))
-        if CONFIG[CAMERA[frame_num]]["close"]:
-            width = self.image.shape[1]
-            self.image = self.image[0:, width // 5: 4 * width // 5]
-        self.show_frame = self.image.copy() if self.image is not None else np.array([])
+        self.show_frame = np.empty((0, 0, 3), dtype=np.uint8)
         self.speak_time = 0
         self.save_img_time = {}
         self.save_name_last = ""
-        self.clothes_de = (CONFIG["Clothes_show"] and self.frame_num == 0)
+        helmet_only = not clothes_requires_vest(CONFIG)
+        self.clothes_de = self.frame_num == 0 and (
+            CONFIG.get("Clothes_show", False) or (helmet_only and CONFIG.get("Clothes_detection", False)))
         self.last_visitor_face_img = None
         self.detect = Detector(frame_num, system)
         self.compar = Comparison(frame_num, system)
@@ -131,13 +130,13 @@ class CameraSystem:
         self._last_window_title = None
         self._sync_window_title(force=True)
         self.win.closeEvent = self.terminate
-        if self.frame_num == 0 and CONFIG["Clothes_show"]:
+        if self.clothes_de:
             self.win.img3.setPixmap(QPixmap(f'{main_path}/other/helmet_R.png'))
-            self.win.img4.setPixmap(QPixmap(f'{main_path}/other/vest_R.png'))
+            self.win.update_img(self.win.img4, QPixmap(f'{main_path}/other/vest_R.png'))
             self.win.img3.setStyleSheet(
                 "QLabel{background-color: rgba(255,0,0,255);}")
-            self.win.img4.setStyleSheet(
-                "QLabel{background-color: rgba(255,0,0,255);}")
+            self.win.update_bgcolor([self.win.img4], [
+                "QLabel{background-color: rgba(255,0,0,255);}"])
             self.win.img3.setScaledContents(True)
             self.win.img4.setScaledContents(True)
 
@@ -187,6 +186,7 @@ class CameraSystem:
                 self.system.health.pulse(f"capture:{self.frame_num}")
             original_frame = self.camera.read()
             if original_frame is None or original_frame.size == 0:
+                self.system.state.frame[self.frame_num] = None
                 time.sleep(0.01)
                 continue
 
@@ -447,9 +447,11 @@ class CameraSystem:
             time.sleep(0.065)
 
     def show_main(self):
-        alpha = 0.1
-        show_img = cv2.addWeighted(cv2.resize(
-            self.image, (self.show_frame.shape[1], self.show_frame.shape[0])), alpha, self.show_frame, 1 - alpha, 0)
+        show_img = self.show_frame.copy()
+        clothes_active = camera_checks_clothes(CONFIG, self.frame_num) and self._is_entry_active()
+        left, right = recognition_roi_bounds(show_img.shape[1], clothes_active=clothes_active)
+        show_img[:, :left] = cv2.convertScaleAbs(show_img[:, :left], alpha=0.9)
+        show_img[:, right:] = cv2.convertScaleAbs(show_img[:, right:], alpha=0.9)
         show_img = cv2.resize(show_img, self.img1_size)
         show_img = cv2.cvtColor(show_img, cv2.COLOR_BGR2RGB)
         h, w, ch = show_img.shape
@@ -485,13 +487,16 @@ class CameraSystem:
 
     def show_save(self):
         h, v = "helmet_R.png", "vest_R.png"
-        # [2026-03-10 Fix] Don't show green icons when suppressed
-        # (e.g., avatar has disappeared but person is still standing there)
-        if not getattr(self.system.state, 'clothes_display_suppressed', [False, False])[self.frame_num]:
+        if clothes_gate_is_fresh(self.system):
+            h, v = "helmet_G.png", "vest_G.png"
+        elif (not self.system.state.clothes_gate_pass
+              and not getattr(self.system.state, 'clothes_display_suppressed', [False, False])[self.frame_num]):
             if self.system.state.clothes[0]:
                 v = "vest_G.png"
             if self.system.state.clothes[2]:
                 h = "helmet_G.png"
+        if not clothes_requires_vest(CONFIG):
+            v = "vest_G.png" if h == "helmet_G.png" else "vest_R.png"
         return QPixmap(f'{main_path}/other/{h}'), QPixmap(f'{main_path}/other/{v}')
 
     def show_hint(self):
@@ -677,6 +682,8 @@ class GlobalState:
     clothes: List[bool] = None
     clothes_gate_pass: bool = False
     clothes_gate_time: float = 0.0
+    clothes_gate_token: object = None
+    clothes_gate_mode: str = "helmet_and_vest"
     check_time: Dict[str, List[Any]] = None
     features_dict: Dict[str, Any] = None
     profile_dict: Dict[str, str] = None
@@ -716,9 +723,7 @@ class FaceRecognitionSystem:
         # [2026-01-24 Fix] 原子打包 (frame, metadata)
         self.state.success_snapshot = [None, None]
         self.state.last_direction = ["In", "Out"]  # Default directions
-        self.state.clothes = [False, False, False]
-        self.state.clothes_gate_pass = False
-        self.state.clothes_gate_time = 0.0
+        reset_clothes_gate(self)
         self.state.clothes_display_suppressed = [
             False, False]  # [2026-03-10] Per-camera suppression
         self.state.check_time, self.state.features_dict, self.state.profile_dict = {}, {}, {}
@@ -772,9 +777,6 @@ class FaceRecognitionSystem:
         Dynamically load the YOLO clothes detection model.
         Safe to call multiple times (idempotent).
         """
-        if hasattr(self, 'model_clothes') and self.model_clothes is not None:
-            return
-
         try:
             LOGGER.info("正在載入衣著辨識模型 (YOLO)...")
             models_dir = Path(f'{os.path.dirname(__file__)}/models')
@@ -782,13 +784,25 @@ class FaceRecognitionSystem:
             model_path = models_dir / model_name
 
             if not model_path.exists():
-                LOGGER.error(f"模型檔案不存在: {model_path}")
-                return
+                raise FileNotFoundError(f"模型檔案不存在: {model_path}")
 
-            self.model_clothes = YOLO(model_path, task='detect')
+            model = getattr(self, 'model_clothes', None)
+            if model is None or getattr(self, '_clothes_model_name', None) != model_name:
+                model = YOLO(model_path, task='detect')
+            required = required_clothes_classes(CONFIG)
+            if any(cls not in model.names for cls in required):
+                raise ValueError(f"模型缺少所需 PPE 類別: {required}; available={model.names}")
+            person_class = clothes_person_class(model.names)
+            if person_class is None or person_class in required:
+                raise ValueError(f"模型缺少獨立的 person 類別: {model.names}")
+            self.model_clothes = model
+            self._clothes_model_name = model_name
+            self.health.set(models=True)
             LOGGER.info("衣著辨識模型載入成功。")
 
         except Exception as e:
+            self.model_clothes = None
+            self.health.set(models=False)
             LOGGER.error(f"載入衣著模型失敗: {e}")
 
     def _is_network_available(self, timeout=3):
@@ -1529,6 +1543,11 @@ class FaceRecognitionSystem:
             # [2026-02-06 Fix] Sync init.model CONFIG global variable
             # Detector logic in init/model.py relies on its own CONFIG copy.
             init.model.CONFIG = CONFIG
+            reset_clothes_gate(self)
+            if CONFIG.get("Clothes_show", False) or CONFIG.get("Clothes_detection", False):
+                self.load_clothes_model()
+            else:
+                self.health.set(models=True)
 
             # [2026-05-30 Fix] Update dynamic runtime variables from new CONFIG
             gm = CONFIG.get("min_face", 100)

@@ -205,6 +205,19 @@ class StoreTests(FilesystemTests):
 
 
 class HealthTests(unittest.TestCase):
+    def test_queue_storage_failure_blocks_health_until_recovered(self):
+        status = Health()
+        status.set(config=True, models=True, index=True, inference=True,
+                   mqtt_connected=True, mqtt_subscribed=True, sync=True)
+        status.pulse("gui")
+        self.assertTrue(status.snapshot()["healthy"])
+        status.set(api_queue=False)
+        self.assertFalse(status.snapshot()["core_ok"])
+        self.assertFalse(status.snapshot()["update_ready"])
+        self.assertTrue(status.snapshot()["external_ok"])
+        status.set(api_queue=True)
+        self.assertTrue(status.snapshot()["healthy"])
+
     def test_camera_frames_optional_but_capture_worker_required(self):
         status = Health()
         status.set(config=True, models=True, index=True, inference=True,

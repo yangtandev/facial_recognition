@@ -192,6 +192,83 @@ class HazardQueueTest(unittest.TestCase):
         return {"func_name": "face_recognition_" + action, "args": ["EMP001"],
                 "staff_id": "EMP001", "action": action, "hazard_context": context}
 
+    def test_queue_recreates_deleted_shared_target_without_replacing_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shared = os.path.join(directory, "shared", "data")
+            app = os.path.join(directory, "app")
+            os.mkdir(app)
+            link = os.path.join(app, "data")
+            os.symlink(shared, link)
+            with patch.object(functions, "API_QUEUE_PATH", os.path.join(link, "pending.json")):
+                item = self.item()
+                functions._save_api_queue_locked([item])
+                self.assertEqual([item], functions._load_api_queue_locked())
+                os.unlink(os.path.join(shared, "pending.json"))
+                os.rmdir(shared)
+                functions._save_api_queue_locked([])
+                self.assertEqual([], functions._load_api_queue_locked())
+            self.assertTrue(os.path.islink(link))
+            self.assertEqual(shared, os.readlink(link))
+
+    def test_enqueue_storage_error_is_reported_without_killing_caller(self):
+        self.system.health = Mock()
+        with patch.object(functions, "_enqueue_api_retry", side_effect=OSError("disk full")):
+            self.assertIs(False, functions.async_api_call(self.func, system=self.system))
+        self.system.health.set.assert_called_with(api_queue=False)
+        with patch.object(functions, "_enqueue_api_retry"):
+            self.assertIs(True, functions.async_api_call(self.func, system=self.system))
+        self.system.health.set.assert_called_with(api_queue=True)
+
+    def test_failed_queue_replace_preserves_existing_pending_calls(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                functions, "API_QUEUE_PATH", os.path.join(directory, "pending.json")):
+            original = self.item()
+            functions._save_api_queue_locked([original])
+            with patch.object(functions.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    functions._save_api_queue_locked([])
+            self.assertEqual([original], functions._load_api_queue_locked())
+            functions._save_api_queue_locked([])
+            self.assertEqual([], functions._load_api_queue_locked())
+
+    def test_worker_survives_storage_error_and_retries(self):
+        self.system.health = Mock()
+        recovered = threading.Event()
+
+        def save(items):
+            if not recovered.is_set():
+                recovered.set()
+                raise PermissionError("read only")
+            self.system._shutdown_flag = True
+
+        with patch.object(functions, "_load_api_queue_locked", return_value=[]), \
+                patch.object(functions, "_save_api_queue_locked", side_effect=save) as writer, \
+                patch.object(functions.time, "sleep"):
+            functions._ensure_api_retry_worker(self.system)
+            self.system._api_retry_thread.join(2)
+            self.assertFalse(self.system._api_retry_thread.is_alive())
+            self.assertEqual(2, writer.call_count)
+        self.system.health.set.assert_any_call(api_queue=False)
+        self.system.health.set.assert_called_with(api_queue=True)
+
+    def test_failed_enqueue_does_not_speak_success_or_open_door(self):
+        self.system.state.last_direction = ["In", "Out"]
+        self.system.state.hint_text = ["", ""]
+        self.system.state.hazard_notices = [self.notice, HazardNoticeState(ENABLED)]
+        self.system.speaker = Mock()
+        self.system.health = Mock()
+        config_data = dict(ENABLED, Schedule={"enabled": False}, Clothes_detection=False,
+                           say={"in": "請進入", "out": "請離開"}, door="1")
+        with patch.object(functions, "CONFIG", config_data), \
+                patch.object(functions, "_enqueue_api_retry", side_effect=PermissionError("read only")), \
+                patch.object(functions.threading, "Timer") as timer:
+            for camera in (0, 1):
+                functions.check_in_out(self.system, "測試人員", "EMP001", camera, False, 0.99)
+                self.assertIn("儲存失敗", self.system.state.hint_text[camera])
+        self.system.speaker.say.assert_not_called()
+        timer.assert_not_called()
+        self.system.health.set.assert_called_with(api_queue=False)
+
     def test_disabled_and_legacy_queue_use_original_function(self):
         item = self.item()
         for config_data in ({}, ENABLED):

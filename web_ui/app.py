@@ -4,6 +4,7 @@ import json
 import subprocess
 import signal
 from ota.core import save_config
+from init.ppe import CLOTHES_GATE_MODES, DEFAULT_CLOTHES_GATE_MODE
 
 app = Flask(__name__)
 app.secret_key = 'facial_recognition_secret_key_2026'
@@ -64,6 +65,8 @@ def update_config():
         return jsonify({"error": "Unauthorized"}), 401
     try:
         new_config = request.json
+        if new_config.get("Clothes_gate_mode", DEFAULT_CLOTHES_GATE_MODE) not in CLOTHES_GATE_MODES:
+            return jsonify({"success": False, "message": "服裝通過條件須選擇只需安全帽或安全帽＋反光背心。"}), 400
 
         save_config_file(new_config)
 

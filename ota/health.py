@@ -32,7 +32,7 @@ class Health:
         self.lock = threading.Lock()
         self.checks = {"config": False, "models": False, "index": False,
                        "inference": False, "mqtt_connected": False,
-                       "mqtt_subscribed": False, "sync": False}
+                       "mqtt_subscribed": False, "sync": False, "api_queue": True}
         self.progress = {}
         self.cameras = []
 
@@ -52,7 +52,7 @@ class Health:
                                for task in ("capture", "detector", "comparison")]
             live = {name: bool(self.progress.get(name) and now - self.progress[name][1] < 15)
                     for name in names}
-            core = all(self.checks[name] for name in ("config", "models", "index", "inference")) and all(live.values())
+            core = all(self.checks[name] for name in ("config", "models", "index", "inference", "api_queue")) and all(live.values())
             external = all(self.checks[name] for name in ("mqtt_connected", "mqtt_subscribed", "sync"))
             cameras = {str(camera): bool(self.progress.get(f"frame:{camera}")
                        and now - self.progress[f"frame:{camera}"][1] < 15) for camera in self.cameras}

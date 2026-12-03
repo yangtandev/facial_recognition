@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw, ImageEnhance
 
 from init.log import LOGGER
 from init.hazard_notice import post_checked_recognition
+from init.ppe import clothes_gate_mode, clothes_requires_vest
 
 with open(os.path.join(os.path.dirname(__file__), "../config.json"), "r", encoding="utf-8") as json_file:
     CONFIG = json.load(json_file)
@@ -33,35 +34,50 @@ def clothes_gate_hold_seconds():
         return CLOTHES_GATE_HOLD_SECONDS
 
 
-def clothes_gate_is_fresh(system, now=None):
+def clothes_gate_is_fresh(system, now=None, *, token=None):
     now = time.time() if now is None else now
+    mode = clothes_gate_mode(CONFIG)
+    if getattr(system.state, "clothes_gate_mode", "helmet_and_vest") != mode:
+        reset_clothes_gate(system)
+        return False
     gate_time = getattr(system.state, "clothes_gate_time", 0.0)
     return bool(
         getattr(system.state, "clothes_gate_pass", False) and
-        now - gate_time <= clothes_gate_hold_seconds()
+        (token is None or token is getattr(system.state, "clothes_gate_token", None)) and
+        0 <= now - gate_time <= clothes_gate_hold_seconds()
     )
 
 
-def apply_clothes_gate_hold(system, clothes_state, now=None):
+def reset_clothes_gate(system):
+    system.state.clothes_gate_pass = False
+    system.state.clothes_gate_time = 0.0
+    system.state.clothes_gate_token = None
+    system.state.clothes_gate_mode = clothes_gate_mode(CONFIG)
+    system.state.clothes = [False, False, False]
+
+
+def apply_clothes_gate_hold(system, clothes_state, now=None, *, retain=False):
     now = time.time() if now is None else now
     clothes_state = list(clothes_state)
-    passed_now = bool(clothes_state[0] and clothes_state[2])
+    requires_vest = clothes_requires_vest(CONFIG)
+    passed_now = bool(clothes_state[2] and (not requires_vest or clothes_state[0]))
+    fresh = clothes_gate_is_fresh(system, now)
+    system.state.clothes = clothes_state
 
     if passed_now:
-        system.state.clothes_gate_pass = True
+        system.state.clothes_gate_mode = clothes_gate_mode(CONFIG)
+        if not fresh:
+            system.state.clothes_gate_token = object()
         system.state.clothes_gate_time = now
-        system.state.clothes = clothes_state
+        system.state.clothes_gate_pass = True
         return True
 
-    if clothes_gate_is_fresh(system, now):
-        clothes_state[0] = True
-        clothes_state[2] = True
-        system.state.clothes = clothes_state
+    if retain and fresh:
         return True
 
     system.state.clothes_gate_pass = False
     system.state.clothes_gate_time = 0.0
-    system.state.clothes = clothes_state
+    system.state.clothes_gate_token = None
     return False
 
 
@@ -219,7 +235,7 @@ def prefixed_hint_voice(text, filename, camera_num, config_data=None):
     return f"{prefix} {text}", f"{filename}_cam{camera_num}"
 
 
-def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
+def check_in_out(system, staff_name, staff_id, camera_num, n, confidence, *, clothes_gate_token=None):
     """
     根據攝影機與時間控制簽到/簽離邏輯，並執行 API 上傳與語音播放。
 
@@ -229,7 +245,7 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
     :param camera_num: 攝影機編號(0 為進入, 1 為離開)
     :param n: 是否為單鏡頭模式(True=單鏡頭自動切換, False=雙鏡頭)
     :param confidence: 辨識信賴度
-    :return: 是否為離開狀態(0=非離開, 1=已離開超過2秒)
+    :return: None 表示 PPE 攔截，否則為離開狀態 (0 或 1)
     """
     leave = 0
     if not staff_id in system.state.check_time.keys():
@@ -281,17 +297,18 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
 
     if CONFIG.get("Clothes_detection", False) and is_check_in_action:
         now = time.time()
-        clothes_gate_ok = clothes_gate_is_fresh(system, now)
+        clothes_gate_ok = clothes_gate_token is not None and clothes_gate_is_fresh(
+            system, now, token=clothes_gate_token)
         if not clothes_gate_ok:
             gate_time = getattr(system.state, "clothes_gate_time", 0.0)
             gate_age = now - gate_time if gate_time else None
             clothes_state = getattr(system.state, "clothes", [False, False, False])
             LOGGER.info(
-                f"[服裝硬閘] staff_id={staff_id} 已辨識但未同時通過背心與安全帽，取消刷入/開門 "
+                f"[服裝硬閘] staff_id={staff_id} 未通過 {clothes_gate_mode(CONFIG)}，取消刷入/開門 "
                 f"clothes={clothes_state} gate_pass={getattr(system.state, 'clothes_gate_pass', False)} "
                 f"gate_age={gate_age}"
             )
-            return leave
+            return None
 
     LOGGER.info(f"check_in_out: staff_id={staff_id}, camera_num={camera_num}, n_single={n}, schedule_active={schedule_active}, in_action={is_check_in_action}, out_action={is_check_out_action}")
 
@@ -310,7 +327,7 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             system.state.last_direction[camera_num] = "In"
             LOGGER.info(f"DEBUG: Setting last_direction[{camera_num}] to In")
         
-        async_api_call(
+        queued = async_api_call(
             func=API.face_recognition_in,
             args=(staff_id,),
             callback=log_api_result,
@@ -319,6 +336,9 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             action='in',
             hazard_context=hazard_context,
         )
+        if queued is False:
+            system.state.hint_text[camera_num] = "紀錄儲存失敗，請稍後重試"
+            return leave
         # 語音播報：簽到成功為最高優先權 (Priority=1)，可插播提示語音，但會排隊等待其他簽到語音
         system.speaker.say(f"{staff_name}{CONFIG['say']['in']}", staff_name + "_in", priority=1, token=staff_id)
 
@@ -330,7 +350,7 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             system.state.last_direction[camera_num] = "Out"
             LOGGER.info(f"DEBUG: Setting last_direction[{camera_num}] to Out")
 
-        async_api_call(
+        queued = async_api_call(
             func=API.face_recognition_out,
             args=(staff_id,),
             callback=log_api_result,
@@ -339,6 +359,9 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence):
             action='out',
             hazard_context=hazard_context,
         )
+        if queued is False:
+            system.state.hint_text[camera_num] = "紀錄儲存失敗，請稍後重試"
+            return leave
         # 語音播報：簽離成功為最高優先權 (Priority=1)
         system.speaker.say(f"{staff_name}{CONFIG['say']['out']}", staff_name + "_out", priority=1, token=staff_id)
 
@@ -617,11 +640,14 @@ def _load_api_queue_locked():
 
 
 def _save_api_queue_locked(queue_items):
-    os.makedirs(os.path.dirname(API_QUEUE_PATH), exist_ok=True)
-    tmp_path = f"{API_QUEUE_PATH}.tmp"
+    # OTA's data link may outlive its shared target after a Git checkout/pull.
+    # Create the resolved target, rather than trying to mkdir a dangling link.
+    queue_path = os.path.realpath(API_QUEUE_PATH)
+    os.makedirs(os.path.dirname(queue_path), exist_ok=True)
+    tmp_path = f"{queue_path}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(queue_items, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, API_QUEUE_PATH)
+    os.replace(tmp_path, queue_path)
 
 
 def _prune_expired_api_calls(queue_items):
@@ -686,63 +712,72 @@ def _ensure_api_retry_worker(system):
     def retry_worker():
         LOGGER.info("Starting persistent API FIFO queue worker...")
         while not getattr(system, "_shutdown_flag", False):
-            item = None
-            with system._api_retry_lock:
-                queue_items = _prune_expired_api_calls(_load_api_queue_locked())
-                if queue_items:
-                    queue_items.sort(key=lambda x: x.get("created_at", 0))
-                    item = queue_items[0]
-                _save_api_queue_locked(queue_items)
-
-            if item is None:
-                time.sleep(1)
-                continue
-
             try:
-                func = _resolve_api_func(item["func_name"])
-                result = _execute_queued_api(item, func, system)
-                if result in [201, 202]:
-                    _apply_api_success(
-                        func, result,
-                        callback=_resolve_api_callback(item.get("callback_name")),
-                        system=system,
-                        staff_id=item.get("staff_id"),
-                        action=item.get("action"),
-                    )
-                    with system._api_retry_lock:
-                        queue_items = _load_api_queue_locked()
-                        queue_items = [
-                            q for q in queue_items if q.get("id") != item.get("id")]
-                        _save_api_queue_locked(queue_items)
-                    LOGGER.info(
-                        f"[{item['func_name']}] pending API call flushed "
-                        f"(created_at={item['created_at']:.0f}, attempts={item.get('attempts', 0) + 1})")
-                    continue
-                if _is_non_retryable_api_status(result):
-                    with system._api_retry_lock:
-                        queue_items = _load_api_queue_locked()
-                        queue_items = [
-                            q for q in queue_items if q.get("id") != item.get("id")]
-                        _save_api_queue_locked(queue_items)
-                    LOGGER.error(
-                        f"[{item['func_name']}] discarded non-retryable API call "
-                        f"(status={result}, staff_id={item.get('staff_id')}, "
-                        f"action={item.get('action')}, args={item.get('args')})")
-                    continue
-                raise RuntimeError(f"API 回傳代碼 {result} (非預期的 201 或 202)")
-            except Exception as e:
-                attempts = int(item.get("attempts", 0)) + 1
-                LOGGER.warning(
-                    f"[{item.get('func_name')}] pending API call failed, will retry: {e}")
+                item = None
                 with system._api_retry_lock:
-                    queue_items = _load_api_queue_locked()
-                    for q in queue_items:
-                        if q.get("id") == item.get("id"):
-                            q["attempts"] = attempts
-                            q["last_error"] = str(e)
-                            q["last_attempt_at"] = time.time()
-                            break
-                    _save_api_queue_locked(_prune_expired_api_calls(queue_items))
+                    queue_items = _prune_expired_api_calls(_load_api_queue_locked())
+                    if queue_items:
+                        queue_items.sort(key=lambda x: x.get("created_at", 0))
+                        item = queue_items[0]
+                    _save_api_queue_locked(queue_items)
+                    if getattr(system, "health", None) is not None:
+                        system.health.set(api_queue=True)
+
+                if item is None:
+                    time.sleep(1)
+                    continue
+
+                try:
+                    func = _resolve_api_func(item["func_name"])
+                    result = _execute_queued_api(item, func, system)
+                    if result in [201, 202]:
+                        _apply_api_success(
+                            func, result,
+                            callback=_resolve_api_callback(item.get("callback_name")),
+                            system=system,
+                            staff_id=item.get("staff_id"),
+                            action=item.get("action"),
+                        )
+                        with system._api_retry_lock:
+                            queue_items = _load_api_queue_locked()
+                            queue_items = [
+                                q for q in queue_items if q.get("id") != item.get("id")]
+                            _save_api_queue_locked(queue_items)
+                        LOGGER.info(
+                            f"[{item['func_name']}] pending API call flushed "
+                            f"(created_at={item['created_at']:.0f}, attempts={item.get('attempts', 0) + 1})")
+                        continue
+                    if _is_non_retryable_api_status(result):
+                        with system._api_retry_lock:
+                            queue_items = _load_api_queue_locked()
+                            queue_items = [
+                                q for q in queue_items if q.get("id") != item.get("id")]
+                            _save_api_queue_locked(queue_items)
+                        LOGGER.error(
+                            f"[{item['func_name']}] discarded non-retryable API call "
+                            f"(status={result}, staff_id={item.get('staff_id')}, "
+                            f"action={item.get('action')}, args={item.get('args')})")
+                        continue
+                    raise RuntimeError(f"API 回傳代碼 {result} (非預期的 201 或 202)")
+                except Exception as e:
+                    attempts = int(item.get("attempts", 0)) + 1
+                    LOGGER.warning(
+                        f"[{item.get('func_name')}] pending API call failed, will retry: {e}")
+                    with system._api_retry_lock:
+                        queue_items = _load_api_queue_locked()
+                        for q in queue_items:
+                            if q.get("id") == item.get("id"):
+                                q["attempts"] = attempts
+                                q["last_error"] = str(e)
+                                q["last_attempt_at"] = time.time()
+                                break
+                        _save_api_queue_locked(_prune_expired_api_calls(queue_items))
+                    time.sleep(5)
+
+            except OSError:
+                LOGGER.exception("API queue storage failed; worker will retry")
+                if getattr(system, "health", None) is not None:
+                    system.health.set(api_queue=False)
                 time.sleep(5)
 
     system._api_retry_thread = threading.Thread(
@@ -793,15 +828,24 @@ def async_api_call(func, args=(), callback=None, max_retries=20, retry_delay=0.5
     :param staff_id: 要更新狀態的人員ID
     :param action: 'in' 或 'out'，決定如何更新狀態
     """
-    _enqueue_api_retry(
-        func,
-        args=args,
-        callback=callback,
-        system=system,
-        staff_id=staff_id,
-        action=action,
-        hazard_context=hazard_context,
-    )
+    try:
+        _enqueue_api_retry(
+            func,
+            args=args,
+            callback=callback,
+            system=system,
+            staff_id=staff_id,
+            action=action,
+            hazard_context=hazard_context,
+        )
+    except OSError:
+        LOGGER.exception("API queue storage failed; recognition event was not saved")
+        if getattr(system, "health", None) is not None:
+            system.health.set(api_queue=False)
+        return False
+    if getattr(system, "health", None) is not None:
+        system.health.set(api_queue=True)
+    return True
 
 def log_api_result(res):
     """

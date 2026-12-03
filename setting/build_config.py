@@ -50,6 +50,7 @@ default_config = {
         ]
     },
     "Clothes_detection": False,
+    "Clothes_gate_mode": "helmet_and_vest",
     "hazard_notice_enabled": False,
     "hazard_notice_seconds": 5,
     "Clothes_show": False,

@@ -15,6 +15,7 @@ from PyQt5.QtGui import QFont, QIcon
 from ui import styles
 from ui.window_title import LargeTitleBar
 from ota.core import save_config
+from init.ppe import clothes_gate_mode
 
 # 設定檔路徑
 CONFIG_PATH = os.path.join(os.path.dirname(
@@ -276,6 +277,10 @@ class ConfigWindow(QWidget):
         # 功能開關
         group_feat, form_feat = self.create_form_group("功能開關")
         self.chk_clothes = QCheckBox("啟用服裝/安全帽偵測 (Clothes Detection)")
+        self.clothes_gate_mode = QComboBox()
+        self.clothes_gate_mode.addItem("安全帽＋反光背心", "helmet_and_vest")
+        self.clothes_gate_mode.addItem("只需安全帽", "helmet_only")
+        self.chk_clothes.toggled.connect(self.clothes_gate_mode.setEnabled)
         self.chk_clothes_show = QCheckBox("顯示服裝偵測框 (Show Clothes Box)")
         self.chk_long_distance = QCheckBox("啟用遠距服裝辨識 (Clothes Zoom Mode)")
         self.clothes_gate_hold_seconds = QDoubleSpinBox()
@@ -288,6 +293,7 @@ class ConfigWindow(QWidget):
         self.chk_auto_open = QCheckBox("開機自動啟動 (Auto Open)")
 
         form_feat.addRow(self.chk_clothes)
+        form_feat.addRow("服裝通過條件：", self.clothes_gate_mode)
         form_feat.addRow(self.chk_clothes_show)
         form_feat.addRow(self.chk_long_distance)
         form_feat.addRow("服裝通過有效時間 (秒):", self.clothes_gate_hold_seconds)
@@ -508,6 +514,9 @@ class ConfigWindow(QWidget):
             self.hazard_notice_seconds.setEnabled(self.chk_hazard_notice.isChecked())
 
             self.chk_clothes.setChecked(cfg.get("Clothes_detection", False))
+            self.clothes_gate_mode.setCurrentIndex(
+                self.clothes_gate_mode.findData(clothes_gate_mode(cfg)))
+            self.clothes_gate_mode.setEnabled(self.chk_clothes.isChecked())
             self.chk_clothes_show.setChecked(cfg.get("Clothes_show", False))
             self.chk_long_distance.setChecked(cfg.get("Long_distance_mode", False))
             self.clothes_gate_hold_seconds.setValue(
@@ -608,6 +617,7 @@ class ConfigWindow(QWidget):
             cfg["hazard_notice_seconds"] = self.hazard_notice_seconds.value()
 
             cfg["Clothes_detection"] = self.chk_clothes.isChecked()
+            cfg["Clothes_gate_mode"] = self.clothes_gate_mode.currentData()
             cfg["Clothes_show"] = self.chk_clothes_show.isChecked()
             cfg["Long_distance_mode"] = self.chk_long_distance.isChecked()
             cfg["Clothes_gate_hold_seconds"] = self.clothes_gate_hold_seconds.value()

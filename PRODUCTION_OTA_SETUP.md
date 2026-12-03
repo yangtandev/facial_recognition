@@ -6,7 +6,29 @@
 
 使用實際運行服務的桌面帳號執行安裝及 `systemctl --user` 指令。準備 Linux x86_64、Python 3.12 與 venv、相機、業務 API、MQTT、建檔照來源及 SMTP。OTA 工具使用系統 Python 3.10 以上，主機需能對外連線至 GitHub HTTPS 和 SMTP。Ubuntu 22.04 請先 [確認 Python 3.12 環境](README.md#python312-on-jammy)。
 
-`helmet-only-clothes-check` 主機若需保留只戴安全帽即可通過的規則，先維持原部署。通用 OTA 依 Git tags 選版，接入後服務會執行通用套件。
+整合版支援 `Clothes_gate_mode`：`helmet_only` 只需安全帽、`helmet_and_vest` 需安全帽＋反光背心。
+只檢查安全帽時仍顯示帽子和背心圖示，兩者同步反映安全帽的通過資格。
+桌面與網頁配置介面皆提供二選一；服裝檢查未啟用時不攔截，出口沿用原本放行規則。
+未設定或無效模式預設為 `helmet_and_vest`，OTA 合併設定時保留現場明確選擇。
+
+`helmet-only-clothes-check` 舊機須等含此功能的 tag 發布並完成測試後再接入；先備份現場設定，
+在接入前將 `Clothes_gate_mode` 設為 `helmet_only`，並明確設定 `Clothes_model=leeyunjai_ppe-11s.pt`、
+`Clothes_model_helmet_class=0`、`Clothes_model_vest_class=4`。只改主線預設不會覆寫舊機的模型設定。
+通用 OTA 不依分支自動推斷規則，仍按角色選 tag；正式機須等待含整合功能的正式 tag。
+驗收須涵蓋戴帽／未戴帽、背心有無、遠近距離、雙模式切換與真人進出；模型類別相容不代表現場準確率已驗收。
+
+兩種服裝模式皆只推論入口畫面中央 50% 寬度，保留全高。一般模式依入口的 `min_face` 判定
+服裝距離；同一人有臉框時使用實際臉寬，沒有臉框時用人體寬度估算。遠距模式可在更遠處檢查；
+若找不到人，或人較遠且裝備未確認，會對同一區域以較大的模型輸入再推論一次。
+自訂模型需有獨立的 `person` 類別；人體寬度的估算及實際辨識距離需用現場鏡頭確認。
+設定「服裝通過有效時間」為 5 秒時，同一人可先在遠處通過，再靠近並達到最小臉寬完成臉辨。
+綠勾會反映仍有效的通過狀態；換人、失去追蹤、到期或偵測到缺少必要裝備時撤銷。
+只有同一幀完整符合條件的偵測會更新有效期；靠近造成的短暫漏檢不會續期。
+入口啟用服裝偵測或顯示服裝框時，採用中央 50% 辨識範圍；純臉辨與出口使用中央 35%。
+若綠勾仍在未著裝時閃現，可查 `[PPE observation]` 的原始狀態與信心值，搭配當下畫面確認模型誤判。
+具備 `no-helmet`／`no-vest` 等負向類別的模型，若同一人相應部位的「未穿戴」信心不低於
+正向結果，會否決該結果。中央區域有多個人，或目標與旁人重疊時，會清除通過資格。
+這是矛盾結果防護，仍須以現場未著裝與正確著裝影像驗證，不能保證模型完全不誤判。
 
 下列指令採用預設路徑。自訂部署請換成該台實際的共享專案與 OTA 狀態目錄。依所選流程在同一個終端操作，先設定路徑與固定的初裝來源。
 
@@ -54,6 +76,11 @@ venv/bin/python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12)
 <a id="ota-enrollment"></a>
 
 ## 接入或維護 OTA
+
+`facial_recognition` 仍承載共用設定與業務資料，OTA 的 `current/data` 等目錄會連到這裡。
+在此目錄執行 Git 切分支或 pull 前，先檢查 `git ls-files -- data media voice log reports img_log config.json`；
+若有輸出，先備份並釐清版本切換是否會刪除或覆蓋資料。`.gitignore` 不會保護已追蹤的檔案。
+取得 OTA 工具優先使用下列獨立目錄流程。
 
 確認原服務正常，並在維護時段操作。先保留該台的設定備份：
 
@@ -143,6 +170,26 @@ python3 -m ota.diagnostics check --project "$FACIAL_PROJECT" --expect-role produ
 <a id="ota-troubleshooting"></a>
 
 ## 故障處理
+
+OTA 自動回退涵蓋更新切換與啟動驗證失敗；已成功結案後的執行期異常不會重新觸發版本回退。
+`latest_update.service_healthy` 是該次更新結案時的結果，`last_health` 也可能是舊快照；
+確認目前狀態請執行即時 `ota.diagnostics check`，不要只看 systemd 的 `active`。
+
+若兩路 comparison 停止，而日誌出現 `FileExistsError` 指向 `current/data`，先確認它連到
+`$FACIAL_PROJECT/data` 且目標目錄遺失。保留日誌並確認是否有待恢復的佇列備份；
+不要直接重送 Git 中的歷史佇列。確認後可重建目錄並重啟服務：
+
+```bash
+test -L "$FACIAL_STATE/current/data" &&
+test "$(readlink "$FACIAL_STATE/current/data")" = "$FACIAL_PROJECT/data" &&
+test ! -e "$FACIAL_PROJECT/data" &&
+test ! -L "$FACIAL_PROJECT/data" &&
+mkdir -p "$FACIAL_PROJECT/data" &&
+systemctl --user restart facial_recognition.service
+```
+
+重啟後依上節執行 15 秒即時驗收，再實測真人進出與 API 紀錄。新版程式會重建遺失的
+佇列目標目錄；若儲存仍失敗，會阻止該次成功語音與開門，並回報 `checks.api_queue=false`。
 
 ```bash
 journalctl --user -u facial_recognition.service -u facial-ota-setup.service \
