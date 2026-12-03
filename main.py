@@ -133,6 +133,8 @@ class CameraSystem:
         if self.clothes_de:
             self.win.img3.setPixmap(QPixmap(f'{main_path}/other/helmet_R.png'))
             self.win.update_img(self.win.img4, QPixmap(f'{main_path}/other/vest_R.png'))
+            if helmet_only:
+                self.win.img4.hide()
             self.win.img3.setStyleSheet(
                 "QLabel{background-color: rgba(255,0,0,255);}")
             self.win.update_bgcolor([self.win.img4], [
@@ -426,8 +428,9 @@ class CameraSystem:
                         bg_colors = [
                             "background-color: rgba(255,0,0,255);", "background-color: rgba(255,0,0,255);"]
 
+                        self.win.my_thread.signal_update_visibility.emit([self.win.img3], True)
                         self.win.my_thread.signal_update_visibility.emit(
-                            bg_objs, True)  # Show
+                            [self.win.img4], clothes_requires_vest(CONFIG))
                         self.win.my_thread.signal_update_img.emit(
                             self.win.img3, img3)
                         self.win.my_thread.signal_update_img.emit(
@@ -487,16 +490,12 @@ class CameraSystem:
 
     def show_save(self):
         h, v = "helmet_R.png", "vest_R.png"
-        if clothes_gate_is_fresh(self.system):
-            h, v = "helmet_G.png", "vest_G.png"
-        elif (not self.system.state.clothes_gate_pass
-              and not getattr(self.system.state, 'clothes_display_suppressed', [False, False])[self.frame_num]):
-            if self.system.state.clothes[0]:
+        if not self.system.state.clothes_display_suppressed[self.frame_num]:
+            clothes = self.system.state.clothes
+            if clothes[0] and clothes_requires_vest(CONFIG):
                 v = "vest_G.png"
-            if self.system.state.clothes[2]:
+            if clothes[2]:
                 h = "helmet_G.png"
-        if not clothes_requires_vest(CONFIG):
-            v = "vest_G.png" if h == "helmet_G.png" else "vest_R.png"
         return QPixmap(f'{main_path}/other/{h}'), QPixmap(f'{main_path}/other/{v}')
 
     def show_hint(self):

@@ -33,8 +33,9 @@ from init.function import (
     check_in_out,
 )
 from init.mediapipe_handler import MediaPipeHandler
-from init.ppe import (HELMET_MIN_CONFIDENCE, camera_checks_clothes, clothes_target_continues,
-                      detect_person_ppe, face_matches_clothes_target, recognition_roi_bounds)
+from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, camera_checks_clothes,
+                      clothes_gate_mode, clothes_target_continues, detect_person_ppe,
+                      face_matches_clothes_target, recognition_roi_bounds)
 
 
 @nb.jit
@@ -158,7 +159,11 @@ class Detector:
         last_detection_time = 0
         previous_ppe_box = None
         previous_ppe_frame = None
+        previous_ppe_mode = None
+        clothes_hits = [0, 0, 0]
         ppe_too_far = False
+        ppe_trace_session = time.time_ns() if self.do_clothes and os.environ.get("PPE_TRACE") == "1" else None
+        ppe_trace_seq = 0
         dummy_input = tensor_test_img[0]
 
         while not self.stop_threads:
@@ -231,15 +236,21 @@ class Detector:
                     clothes_gate_required = self._clothes_gate_required()
                     current_clothes_details = {}
                     ppe_box = previous_ppe_box
+                    ppe_checked = False
                     if self.do_clothes:
                         if not clothes_active:
                             reset_clothes_gate(self.system)
                             ppe_box = previous_ppe_box = previous_ppe_frame = None
+                            clothes_hits = [0, 0, 0]
                             ppe_too_far = False
                         self.system.state.clothes_display_suppressed[self.frame_num] = False
                         if clothes_active and source_frame is not previous_ppe_frame:
+                            ppe_checked = True
                             previous_ppe_frame = source_frame
                             ppe_box = None
+                            ppe_mode = clothes_gate_mode(CONFIG)
+                            observed_clothes = None
+                            face_conflicts = False
                             try:
                                 model = getattr(self.system, "model_clothes", None)
                                 if model is not None:
@@ -248,30 +259,53 @@ class Detector:
                                         face_box=distance_face_box, enable_zoom=clothes_long_distance)
                             except Exception as e:
                                 LOGGER.error(f"衣著偵測失敗: {e}")
-                            same_target = clothes_target_continues(previous_ppe_box, ppe_box)
+                            same_target = (previous_ppe_mode == ppe_mode
+                                           and clothes_target_continues(previous_ppe_box, ppe_box))
                             ppe_too_far = current_clothes_details.get("too_far", False)
                             if not same_target or ppe_too_far:
                                 reset_clothes_gate(self.system)
+                                clothes_hits = [0, 0, 0]
                             previous_ppe_box = ppe_box
+                            previous_ppe_mode = ppe_mode
                             if ppe_box is not None and not ppe_too_far:
                                 face_conflicts = boxes is not None and (
                                     len(boxes) > 1 or (
                                         box is not None and not face_matches_clothes_target(box, ppe_box)))
-                                if clothes_gate_required and face_conflicts:
-                                    # Show the PPE observation, but don't authorize a different face.
+                                if face_conflicts:
                                     reset_clothes_gate(self.system)
-                                    self.system.state.clothes = observed_clothes
+                                    clothes_hits = [0, 0, 0]
                                 else:
                                     absence = current_clothes_details.get("absence", {})
                                     missing_helmet = absence.get("helmet", 0) > 0 and not observed_clothes[2]
                                     missing_vest = (clothes_requires_vest(CONFIG)
                                                     and absence.get("vest", 0) > 0 and not observed_clothes[0])
+                                    clothes_hits = [
+                                        min(hits + 1, PPE_CONFIRMATION_FRAMES) if detected else 0
+                                        for hits, detected in zip(clothes_hits, observed_clothes)
+                                    ]
+                                    confirmed_clothes = [hits == PPE_CONFIRMATION_FRAMES for hits in clothes_hits]
                                     apply_clothes_gate_hold(
-                                        self.system, observed_clothes,
+                                        self.system, confirmed_clothes,
                                         retain=same_target and not (missing_helmet or missing_vest))
 
                     if self.do_clothes:
                         gate_valid = clothes_gate_is_fresh(self.system)
+                        if ppe_trace_session is not None and ppe_checked:
+                            ppe_trace_seq += 1
+                            LOGGER.info("[PPE trace] %s", json.dumps({
+                                "session": ppe_trace_session,
+                                "seq": ppe_trace_seq,
+                                "timestamp": datetime.fromtimestamp(now, self.TIMEZONE).isoformat(),
+                                "mode": ppe_mode,
+                                "same_target": same_target,
+                                "person_box": ppe_box,
+                                "face_conflicts": face_conflicts,
+                                "observed": observed_clothes,
+                                "confirmed": self.system.state.clothes,
+                                "details": current_clothes_details,
+                                "gate_valid": gate_valid,
+                            }))
+
                         observation = (*self.system.state.clothes, gate_valid)
                         if observation != self.last_clothes_observation:
                             LOGGER.info(
@@ -379,6 +413,7 @@ class Detector:
                 reset_clothes_gate(self.system)
                 previous_ppe_box = None
                 previous_ppe_frame = None
+                clothes_hits = [0, 0, 0]
                 ppe_too_far = False
                 self.system.state.frame_data[self.frame_num] = None
 

@@ -113,3 +113,18 @@ systemctl --user restart facial_recognition.service
 ```bash
 venv/bin/python -m unittest ota.test_ota ota.test_setup ota.test_diagnostics ota.test_tag_source
 ```
+
+## 服裝辨識逐影格測試
+
+帽子和背心各自需連續 3 張偵測影格合格才顯示綠勾。雙項模式要求兩件在同一段影格都合格才取得或延長服裝通過效期。短暫漏檢會更新對應的圖示，已取得的通過資格仍依設定效期保留。
+
+在測試機的應用程式環境設定 `PPE_TRACE=1`，啟用入口服裝辨識後開始測試。每張實際執行服裝辨識的影格會寫一筆 `[PPE trace]` 到 `log/faceLog`，包括帽子與背心分數、框、模式和目標是否延續。診斷不存影像，也不改變放行條件。測試結束後移除環境變數。
+
+每趟測試記下起訖時間和實際穿戴狀態。分開測試未戴帽、沒穿背心但有戴帽，以及正確穿戴，避免把途中戴上裝備的影格混進同一個時段。例如：
+
+```bash
+python3 -m init.ppe_trace_summary log/faceLog \
+  --start 2026-12-03T15:34:20+08:00 --end 2026-12-03T15:34:24+08:00
+```
+
+`longest.required` 是同一目標、同一模式下，所有必需裝備同時合格的最長連續張數。`confirmations` 分別計算各連續區段首次達到 2 張或 3 張的次數，並列出從第一張合格到確認的最長額外毫秒數。未穿戴時段的確認次數是潛在誤放行，正確穿戴時段則用來檢查能否確認及增加多少等待。這些統計只比較取得服裝資格的條件，進入紀錄仍需看臉部辨識與實際放行日誌。若 `inference_failures` 大於零，先排除模型或執行問題再重測。

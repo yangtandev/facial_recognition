@@ -17,10 +17,11 @@ from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import QApplication
 
 import init.function as functions
-from init.ppe import (HELMET_MIN_CONFIDENCE, camera_checks_clothes, clothes_gate_mode,
+from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, camera_checks_clothes, clothes_gate_mode,
                       clothes_person_class, clothes_requires_vest, clothes_target_continues,
                       detect_person_ppe, face_matches_clothes_target, recognition_roi_bounds,
                       required_clothes_classes)
+from init.ppe_trace_summary import summarize
 from ota.core import migrate_config
 from setting.build_config import default_config, merge_config
 from ui.config_window import ConfigWindow
@@ -76,23 +77,22 @@ class ClothesGateTest(unittest.TestCase):
             self.assertEqual([True, False, False], self.system.state.clothes)
             self.assertEqual(0, self.system.state.clothes_gate_time)
 
-    def test_icons_and_gate_stay_green_for_the_same_target_then_expire(self):
+    def test_icons_show_each_confirmed_item_even_during_gate_hold(self):
         config = {"Clothes_gate_mode": "helmet_and_vest", "Clothes_gate_hold_seconds": 5}
         show = method("main.py", "CameraSystem", "show_save", {
             "QPixmap": lambda path: Path(path).name, "main_path": str(ROOT),
-            "CONFIG": config, "clothes_gate_is_fresh": functions.clothes_gate_is_fresh,
+            "CONFIG": config,
             "clothes_requires_vest": clothes_requires_vest})
+        self.system.state.clothes_display_suppressed = [False]
         camera = SimpleNamespace(system=self.system, frame_num=0)
-        with patch.object(functions, "CONFIG", config), patch.object(functions.time, "time") as clock:
+        with patch.object(functions, "CONFIG", config):
             functions.apply_clothes_gate_hold(self.system, [True, False, True], 100)
-            clock.return_value = 100
             self.assertEqual(("helmet_G.png", "vest_G.png"), show(camera))
-            self.assertTrue(functions.apply_clothes_gate_hold(self.system, [False] * 3, 101, retain=True))
-            clock.return_value = 105
-            self.assertEqual(("helmet_G.png", "vest_G.png"), show(camera))
+            self.assertTrue(functions.apply_clothes_gate_hold(
+                self.system, [True, False, False], 101, retain=True))
+            self.assertEqual(("helmet_R.png", "vest_G.png"), show(camera))
             self.assertEqual(100, self.system.state.clothes_gate_time)
-            clock.return_value = 105.01
-            self.assertEqual(("helmet_R.png", "vest_R.png"), show(camera))
+            self.assertFalse(functions.clothes_gate_is_fresh(self.system, 105.01))
 
     def test_gate_cannot_be_reused_after_target_changes_or_absence_revokes_it(self):
         with patch.object(functions, "CONFIG", {"Clothes_gate_mode": "helmet_and_vest"}):
@@ -204,8 +204,8 @@ class ClothesModelTest(unittest.TestCase):
         self.assertEqual((100, 200), (offset, crop.shape[1]))
         self.assertTrue(np.all(crop[:, 175:195] == 255))
 
-    def run_detector_frames(self, frames):
-        config = {"Clothes_gate_mode": "helmet_and_vest", "Clothes_gate_hold_seconds": 5}
+    def run_detector_frames(self, frames, *, trace_lines=None, repeat_frame_at=(), mode="helmet_and_vest"):
+        config = {"Clothes_gate_mode": mode, "Clothes_gate_hold_seconds": 5}
         frame = np.zeros((400, 400, 3), dtype=np.uint8)
         system = SimpleNamespace(mp_detectors={}, model_clothes=object(), state=SimpleNamespace(
             frame=[frame], frame_high_res=None, detection_interval=.01, min_face=[100],
@@ -222,7 +222,8 @@ class ClothesModelTest(unittest.TestCase):
                 observe()
             sample = next(sequence)
             detector.stop_threads = len(observations) + 1 == len(frames)
-            system.state.frame[0] = frame.copy()
+            if len(observations) not in repeat_frame_at:
+                system.state.frame[0] = frame.copy()
             boxes = np.array(sample[0]) if sample[0] else None
             return boxes, None, np.zeros((len(sample[0]), 5, 2))
 
@@ -243,9 +244,13 @@ class ClothesModelTest(unittest.TestCase):
         def observe():
             observations.append((list(system.state.clothes), system.state.clothes_gate_pass))
 
+        logger = Mock()
         loop = method("init/model.py", "Detector", "face_detector", {
             "time": functions.time, "cv2": cv2, "tensor_test_img": [None], "CONFIG": config,
-            "LOGGER": Mock(), "POTENTIAL_MISS_RATIO": .8, "datetime": datetime,
+            "LOGGER": logger, "POTENTIAL_MISS_RATIO": .8, "datetime": datetime,
+            "PPE_CONFIRMATION_FRAMES": PPE_CONFIRMATION_FRAMES,
+            "os": SimpleNamespace(environ={"PPE_TRACE": "1"} if trace_lines is not None else {}),
+            "json": json, "clothes_gate_mode": clothes_gate_mode,
             "clothes_target_continues": clothes_target_continues, "clothes_requires_vest": clothes_requires_vest,
             "recognition_roi_bounds": recognition_roi_bounds, "detect_person_ppe": detect,
             "face_matches_clothes_target": face_matches_clothes_target,
@@ -256,29 +261,68 @@ class ClothesModelTest(unittest.TestCase):
                 functions.time, "time", side_effect=iter(100 + i / 10 for i in range(100))):
             loop(detector)
         observe()
+        if trace_lines is not None:
+            trace_lines.extend(call.args[0] % call.args[1] for call in logger.info.call_args_list
+                               if call.args[0] == "[PPE trace] %s")
         return observations, system.state.frame_data[0]
+
+    def test_ppe_trace_compares_raw_streaks_and_logs_live_confirmation(self):
+        person = (80, 70, 240, 380)
+        close = [[100, 100, 210, 210]]
+        hit = (close, person, [True, False, True], {})
+        incomplete = (close, person, [False, False, True], {})
+        other = ([[230, 100, 320, 210]], (225, 80, 345, 390), [True, False, True], {})
+        frames = [hit, hit, incomplete, hit, hit, other, other, other]
+        trace_lines = []
+        observations, _ = self.run_detector_frames(frames, trace_lines=trace_lines, repeat_frame_at={0})
+        self.assertEqual([False] * 7 + [True], [ok for _, ok in observations])
+        self.assertEqual(len(frames) - 1, len(trace_lines))
+        self.assertEqual([True, False, True], json.loads(trace_lines[-1].split("] ", 1)[1])["confirmed"])
+        result = summarize(trace_lines)["helmet_and_vest"]
+        self.assertEqual({"helmet": 4, "vest": 3, "required": 3}, result["longest"])
+        self.assertEqual(2, result["confirmations"][2]["count"])
+        self.assertEqual(1, result["confirmations"][3]["count"])
+        self.assertGreater(result["confirmations"][3]["max_added_ms"],
+                           result["confirmations"][2]["max_added_ms"])
+        helmet_trace = []
+        self.run_detector_frames([incomplete] * 3, trace_lines=helmet_trace, mode="helmet_only")
+        self.assertEqual(3, summarize(helmet_trace)["helmet_only"]["longest"]["required"])
 
     def test_detector_does_not_merge_recent_hits_from_different_frames(self):
         close = [[100, 100, 210, 210]]
         person = (80, 70, 240, 380)
         observations, packet = self.run_detector_frames([
             (close, person, [False, False, True], {}), (close, person, [True, False, False], {})])
-        self.assertEqual([([False, False, True], False), ([True, False, False], False)], observations)
+        self.assertEqual([([False] * 3, False)] * 2, observations)
         self.assertIsNone(packet)
+
+    def test_detector_confirms_each_item_independently_then_allows_face_matching(self):
+        close = [[100, 100, 210, 210]]
+        person = (80, 70, 240, 380)
+        helmet = (close, person, [False, False, True], {})
+        both = (close, person, [True, False, True], {})
+        frames = [helmet] * 3 + [both] * 3
+        observed, packet = self.run_detector_frames(frames[:-1])
+        self.assertEqual([([False] * 3, False)] * 2 + [([False, False, True], False)] * 3, observed)
+        self.assertIsNone(packet)
+        observed, packet = self.run_detector_frames(frames)
+        self.assertEqual(([True, False, True], True), observed[-1])
+        self.assertIsNotNone(packet[5]["clothes_gate_token"])
 
     def test_ppe_before_any_face_then_enter_only_with_the_same_target(self):
         close = [[100, 100, 210, 210]]
         person = (80, 70, 240, 380)
         passed = ([], (105, 100, 215, 330), [True, False, True], {})
-        observed, packet = self.run_detector_frames([passed])
-        self.assertTrue(observed[0][1])
+        confirmed = [passed] * 3
+        observed, packet = self.run_detector_frames(confirmed)
+        self.assertEqual([False, False, True], [ok for _, ok in observed])
         self.assertIsNone(packet)
-        observed, packet = self.run_detector_frames([passed, (close, person, [False] * 3, {})])
-        self.assertEqual([True, True], [ok for _, ok in observed])
+        observed, packet = self.run_detector_frames(confirmed + [(close, person, [False] * 3, {})])
+        self.assertEqual([False, False, True, True], [ok for _, ok in observed])
         self.assertIsNotNone(packet[5]["clothes_gate_token"])
         outside = [[-10, 120, 90, 230]]
-        observed, packet = self.run_detector_frames([passed, (outside + close, person, [False] * 3, {})])
-        self.assertEqual([True, True], [ok for _, ok in observed])
+        observed, packet = self.run_detector_frames(confirmed + [(outside + close, person, [False] * 3, {})])
+        self.assertEqual([False, False, True, True], [ok for _, ok in observed])
         self.assertEqual(close[0], packet[2])
         for next_frame in ((close, person, [True, False, False], {"absence": {"helmet": .8}}),
                            (close, person, [False] * 3, {"too_far": True}),
@@ -286,8 +330,8 @@ class ClothesModelTest(unittest.TestCase):
                            ([[220, 120, 340, 230]], person, [True, False, True], {}),
                            (close + [[235, 120, 345, 230]], person, [True, False, True], {}),
                            ([], None, [False] * 3, {})):
-            observed, packet = self.run_detector_frames([passed, next_frame])
-            self.assertEqual([True, False], [ok for _, ok in observed])
+            observed, packet = self.run_detector_frames(confirmed + [next_frame])
+            self.assertEqual([False, False, True, False], [ok for _, ok in observed])
             self.assertIsNone(packet)
 
     def test_both_modes_use_only_central_crop_and_zoom_can_retry_at_higher_resolution(self):
@@ -558,27 +602,24 @@ class ClothesSettingsTest(unittest.TestCase):
                 finally:
                     window.close()
 
-    def test_helmet_only_displays_both_icons_with_the_same_gate_status(self):
+    def test_helmet_only_does_not_mark_a_vest_confirmed(self):
         config = {"Clothes_gate_mode": "helmet_only", "Clothes_gate_hold_seconds": 5}
-        system = SimpleNamespace(state=SimpleNamespace())
+        system = SimpleNamespace(state=SimpleNamespace(clothes_display_suppressed=[False]))
         cam = SimpleNamespace(system=system, frame_num=0)
         show = method("main.py", "CameraSystem", "show_save", {
             "QPixmap": QPixmap, "main_path": str(ROOT), "CONFIG": config,
-            "clothes_gate_is_fresh": functions.clothes_gate_is_fresh,
             "clothes_requires_vest": clothes_requires_vest})
         window = MainWindow(lambda: None, 0)
         try:
-            with patch.object(functions, "CONFIG", config), patch.object(functions.time, "time") as clock:
+            with patch.object(functions, "CONFIG", config):
                 functions.apply_clothes_gate_hold(system, [False, False, True], 100)
-                functions.apply_clothes_gate_hold(system, [False] * 3, 101, retain=True)
-                for now, color in ((101, "G"), (105, "G"), (105.01, "R")):
-                    clock.return_value = now
-                    for widget, pixmap, name in zip((window.img3, window.img4), show(cam), ("helmet", "vest")):
-                        window.update_img(widget, pixmap)
-                        expected = QPixmap(str(ROOT / "other" / f"{name}_{color}.png"))
-                        self.assertFalse(expected.isNull())
-                        self.assertEqual(expected.toImage(), widget.pixmap().toImage())
-                        self.assertEqual("", widget.text())
+                for widget, pixmap, name in zip(
+                        (window.img3, window.img4), show(cam), ("helmet_G", "vest_R")):
+                    window.update_img(widget, pixmap)
+                    expected = QPixmap(str(ROOT / "other" / f"{name}.png"))
+                    self.assertFalse(expected.isNull())
+                    self.assertEqual(expected.toImage(), widget.pixmap().toImage())
+                    self.assertEqual("", widget.text())
         finally:
             window.my_thread.wait(1000)
             window.close()
