@@ -133,8 +133,6 @@ class CameraSystem:
         if self.clothes_de:
             self.win.img3.setPixmap(QPixmap(f'{main_path}/other/helmet_R.png'))
             self.win.update_img(self.win.img4, QPixmap(f'{main_path}/other/vest_R.png'))
-            if helmet_only:
-                self.win.img4.hide()
             self.win.img3.setStyleSheet(
                 "QLabel{background-color: rgba(255,0,0,255);}")
             self.win.update_bgcolor([self.win.img4], [
@@ -428,9 +426,7 @@ class CameraSystem:
                         bg_colors = [
                             "background-color: rgba(255,0,0,255);", "background-color: rgba(255,0,0,255);"]
 
-                        self.win.my_thread.signal_update_visibility.emit([self.win.img3], True)
-                        self.win.my_thread.signal_update_visibility.emit(
-                            [self.win.img4], clothes_requires_vest(CONFIG))
+                        self.win.my_thread.signal_update_visibility.emit(bg_objs, True)
                         self.win.my_thread.signal_update_img.emit(
                             self.win.img3, img3)
                         self.win.my_thread.signal_update_img.emit(
@@ -492,9 +488,11 @@ class CameraSystem:
         h, v = "helmet_R.png", "vest_R.png"
         if not self.system.state.clothes_display_suppressed[self.frame_num]:
             clothes = self.system.state.clothes
-            if clothes[0] and clothes_requires_vest(CONFIG):
+            helmet = clothes[2]
+            vest = clothes[0] if clothes_requires_vest(CONFIG) else helmet
+            if vest:
                 v = "vest_G.png"
-            if clothes[2]:
+            if helmet:
                 h = "helmet_G.png"
         return QPixmap(f'{main_path}/other/{h}'), QPixmap(f'{main_path}/other/{v}')
 

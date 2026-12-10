@@ -602,27 +602,53 @@ class ClothesSettingsTest(unittest.TestCase):
                 finally:
                     window.close()
 
-    def test_helmet_only_does_not_mark_a_vest_confirmed(self):
-        config = {"Clothes_gate_mode": "helmet_only", "Clothes_gate_hold_seconds": 5}
-        system = SimpleNamespace(state=SimpleNamespace(clothes_display_suppressed=[False]))
-        cam = SimpleNamespace(system=system, frame_num=0)
+    def test_helmet_only_shows_both_icons_and_checks_them_together(self):
+        config = {"Clothes_gate_mode": "helmet_only"}
         show = method("main.py", "CameraSystem", "show_save", {
             "QPixmap": QPixmap, "main_path": str(ROOT), "CONFIG": config,
             "clothes_requires_vest": clothes_requires_vest})
-        window = MainWindow(lambda: None, 0)
-        try:
-            with patch.object(functions, "CONFIG", config):
-                functions.apply_clothes_gate_hold(system, [False, False, True], 100)
-                for widget, pixmap, name in zip(
-                        (window.img3, window.img4), show(cam), ("helmet_G", "vest_R")):
-                    window.update_img(widget, pixmap)
-                    expected = QPixmap(str(ROOT / "other" / f"{name}.png"))
-                    self.assertFalse(expected.isNull())
-                    self.assertEqual(expected.toImage(), widget.pixmap().toImage())
-                    self.assertEqual("", widget.text())
-        finally:
-            window.my_thread.wait(1000)
-            window.close()
+        clock = Mock()
+        update_screen = method("main.py", "CameraSystem", "updata_screen", {"time": clock})
+        cases = (
+            (True, False, False, "R"),
+            (True, True, False, "G"),
+            (True, True, True, "R"),
+            (False, True, False, None),
+        )
+        for is_entry, helmet, suppressed, color in cases:
+            with self.subTest(is_entry=is_entry, helmet=helmet, suppressed=suppressed):
+                system = SimpleNamespace(state=SimpleNamespace(clothes_display_suppressed=[suppressed]))
+                with patch.object(functions, "CONFIG", config):
+                    self.assertEqual(helmet, functions.apply_clothes_gate_hold(
+                        system, [False, False, helmet], 100))
+
+                window = MainWindow(lambda: None, 0)
+                try:
+                    cam = SimpleNamespace(
+                        win=window, system=system, frame_num=0, clothes_de=True, stop_threads=False,
+                        show_frame=np.zeros((1, 1, 3), dtype=np.uint8),
+                        _is_entry_active=Mock(return_value=is_entry), _sync_window_title=Mock(),
+                        show_main=QPixmap, shwo_head=QPixmap, show_hint=Mock(return_value=("", "")))
+                    cam.show_save = lambda: show(cam)
+                    icons = (window.img3, window.img4)
+                    window.update_visibility(icons, not is_entry)
+                    clock.sleep.side_effect = [None, None]
+
+                    def stop_after_update():
+                        cam.stop_threads = True
+                        return "", ""
+
+                    cam.show_hint.side_effect = stop_after_update
+                    update_screen(cam)
+                    for widget, item in zip(icons, ("helmet", "vest")):
+                        self.assertEqual(not is_entry, widget.isHidden())
+                        if is_entry:
+                            expected = QPixmap(str(ROOT / "other" / f"{item}_{color}.png"))
+                            self.assertFalse(expected.isNull())
+                            self.assertEqual(expected.toImage(), widget.pixmap().toImage())
+                finally:
+                    window.my_thread.wait(1000)
+                    window.close()
 
     def test_ota_and_config_generator_preserve_site_mode_and_model(self):
         manifest = json.loads((ROOT / "ota/deploy.json").read_text())
