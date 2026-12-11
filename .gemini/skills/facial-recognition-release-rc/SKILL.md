@@ -1,19 +1,19 @@
 ---
 name: facial-recognition-release-rc
-description: Apply this facial_recognition repository's SemVer release-candidate policy when preparing a commit, version tag, release notes, RC release, or promotion to a production release. Applies only to this repository; ordinary commits do not require a release.
+description: Apply this facial_recognition repository's SemVer release-candidate policy when preparing a commit, version tag, release notes, RC release, or promotion to a production release. Applies only to this repository; authorized commits get a local RC tag by default.
 ---
 
 # Facial Recognition RC Releases
 
 ## Scope
 
-Use only for this facial_recognition repository. Keep user-level Codex and
-Gemini skills unchanged. When a general Conventional Commit/SemVer skill also
-applies, use its commit-message conventions and this skill's release lifecycle
-and version selection instead of its stable-only version assumptions.
+Use only for this facial_recognition repository. Apply the global
+`conventional-semver-commit` skill for commit formatting and this skill for
+the RC lifecycle and version selection.
 
-Preparing a commit does not automatically publish a release. Follow the user's
-Git authorization separately for staging, committing, tagging, and pushing.
+For an explicit commit request with clear scope, include release notes and
+create the next local RC tag on the commit by default, including docs and tests.
+Honor explicit requests to skip the tag. Push only when the user requests it.
 
 ## Version selection
 
@@ -25,8 +25,8 @@ Git authorization separately for staging, committing, tagging, and pushing.
   Compare SemVer components numerically, not as strings.
 - Choose a new target from all release changes since that stable baseline:
   compatible fixes/performance changes -> patch; compatible features -> minor;
-  breaking changes -> major. Documentation-only commits need no release unless
-  the user explicitly requests one.
+  breaking changes -> major. For docs-only or test-only changes, continue the
+  active RC cycle or start the next patch RC if no cycle is active.
 - First test release for that target: `vX.Y.Z-rc.1`.
 - Fixes during that RC cycle increment only `N`, for example
   `v1.0.1-rc.1` -> `v1.0.1-rc.2`, rather than starting `v1.0.2-rc.1`.

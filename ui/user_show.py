@@ -338,8 +338,13 @@ class MainWindow(QWidget, Ui_Form):
 
     def apply_primary_hint_style(self):
         font = QFont("Microsoft JhengHei", self.primary_hint_font_size(), QFont.Bold)
-        self.hint2.setFont(font)
         self.hint2.setWordWrap(True)
+        self.hint2.setFont(font)
+        # Measure the wrapped text at the current width and display DPI.
+        while (font.pointSize() > 1
+               and self.hint2.heightForWidth(self.hint2.width()) > self.hint2.height()):
+            font.setPointSize(font.pointSize() - 1)
+            self.hint2.setFont(font)
 
     def primary_hint_font_size(self):
         return max(
