@@ -64,6 +64,7 @@ CLOTHES_INTERNAL_VEST_CLASS = 0
 CLOTHES_INTERNAL_HELMET_CLASS = 2
 POTENTIAL_MISS_RATIO = 0.8
 Z_SCORE_THRESHOLD = 1.5
+ENABLE_SUNSET_FILTER = False  # 暗場測試期間暫停直射光拒絕。
 QUALITY_RULE_VERSION = "2026-05-29.1"
 
 test_img = cv2.imread(os.path.join(
@@ -1547,7 +1548,7 @@ class Comparison:
                 quality_low_light_metrics = analyze_low_light(frame_to_use, box)
                 metrics['quality_low_light'] = quality_low_light_metrics
 
-                if is_sunset_condition(frame_to_use, box, points):
+                if ENABLE_SUNSET_FILTER and is_sunset_condition(frame_to_use, box, points):
                     return 0.0, "光線直射 (Sunset Mode)", metrics
 
                 blur_metrics = analyze_face_blur(frame_to_use, box)
