@@ -77,6 +77,39 @@ venv/bin/python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12)
 
 ## 接入或維護 OTA
 
+### 舊版正式機的一次性自動接入
+
+已在運行的正式機（包括只可用 AnyDesk 操作的主機）可使用單檔腳本
+[`enroll_ota.py`](enroll_ota.py)。把腳本複製到主機的專案目錄以外，登入目前運行
+辨識的桌面帳號，在維護時段執行：
+
+```bash
+python3.12 ~/Downloads/enroll_ota.py
+# 專案不在 ~/facial_recognition 時
+python3.12 ~/Downloads/enroll_ota.py --project /path/to/facial_recognition
+```
+
+適用於已有 `facial_recognition.service`、`config.json`、Git LFS、Python 3.12
+與 venv 的 Linux x86_64 主機，OTA 狀態使用預設目錄。首次執行會在連網前
+先用隱藏提示收取 GitHub token 和 Gmail 應用程式密碼，暫存在記憶體，稍後交給
+OTA 精靈使用。公開 repo 的 token 可留空。精靈再詢問其他設定；Gmail 的主機、
+TLS 和連接埠填 `smtp.gmail.com`、`starttls`、`587`。選擇寄測試信後確認實際收件。
+重跑保留既有帳密，如需修改請加 `--configure`，帳密欄按 Enter 可沿用原值。
+
+腳本會核對固定來源的 OTA 工具、備份舊機設定、補入已知會遇到 PyPI 404 的鎖定
+MediaPipe wheel，並用既有 OTA 選擇正式 tag、準備和驗收。已知的舊 LFS 問題或
+MediaPipe 404 符合補救條件時只重試一次；其他失敗會停止並保留日誌。
+
+只有 15 秒健康檢查通過才會切 `main`。若舊版仍追蹤 `config.json` 或
+`data/pending_api_calls.json`，會短暫停止辨識、私下備份這些檔案、切分支後還原
+並重新驗收。其他已追蹤的業務檔、其他已追蹤修改及無法快轉的本機 `main` 需先人工
+處理。Git 切換若中斷並留下 `main-cutover.json`，請依
+`~/.local/share/facial-ota/main-cutover.json` 記載的備份位置核對現行檔案，
+確認資料和服務已恢復後再清除該記錄。不要直接用舊備份覆蓋新增的待送資料。
+
+看到 `完成：OTA …，Git main …` 才算腳本驗收通過。之後仍需實測真人進出、語音與
+建檔照同步。一般版本更新由 OTA 背景輪詢執行。以下是需要逐步維護時的手動流程。
+
 `facial_recognition` 仍承載共用設定與業務資料，OTA 的 `current/data` 等目錄會連到這裡。
 在此目錄執行 Git 切分支或 pull 前，先檢查 `git ls-files -- data media voice log reports img_log config.json`；
 若有輸出，先備份並釐清版本切換是否會刪除或覆蓋資料。`.gitignore` 不會保護已追蹤的檔案。
