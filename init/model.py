@@ -33,6 +33,7 @@ from init.function import (
     check_in_out,
 )
 from init.mediapipe_handler import MediaPipeHandler
+from setting.build_config import recognition_filters
 from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, camera_checks_clothes,
                       clothes_gate_mode, clothes_target_continues, detect_person_ppe,
                       face_matches_clothes_target, recognition_roi_bounds)
@@ -64,8 +65,7 @@ CLOTHES_INTERNAL_VEST_CLASS = 0
 CLOTHES_INTERNAL_HELMET_CLASS = 2
 POTENTIAL_MISS_RATIO = 0.8
 Z_SCORE_THRESHOLD = 1.5
-ENABLE_SUNSET_FILTER = False  # 暗場測試期間暫停直射光拒絕。
-QUALITY_RULE_VERSION = "2026-05-29.1"
+QUALITY_RULE_VERSION = "2026-12-15.1"
 
 test_img = cv2.imread(os.path.join(
     os.path.dirname(__file__), "../other/test_img.jpg"))
@@ -208,8 +208,9 @@ class Detector:
                     face_width = 0
                     distance_face_box = None
                     min_face_val = self.system.state.min_face[self.frame_num]
+                    filters = recognition_filters(CONFIG)
 
-                    if clothes_active and boxes is not None:
+                    if filters["center"] and clothes_active and boxes is not None:
                         central_faces = [i for i, face in enumerate(boxes)
                                          if roi_x1 <= (face[0] + face[2]) / 2 < roi_x2]
                         boxes = boxes[central_faces] if central_faces else None
@@ -226,7 +227,8 @@ class Detector:
                         in_roi = roi_x1 <= center_x <= roi_x2
                         if in_roi and len(boxes) == 1:
                             distance_face_box = [x1, y1, x2, y2]
-                        if not in_roi or face_width < (min_face_val * det_ratio):
+                        if ((filters["center"] and not in_roi) or
+                                (filters["min_face"] and face_width < min_face_val * det_ratio)):
                             box = None
                             points = None  # 被過濾掉視為無效
                         else:
@@ -329,7 +331,7 @@ class Detector:
                     clothes_gate_pass = clothes_gate_is_fresh(self.system)
                     face_too_small_for_recognition = (
                         ppe_too_far or (ppe_box is not None and
-                                       (box is None or face_width < min_face_val)))
+                                       (box is None or (filters["min_face"] and face_width < min_face_val))))
 
                     # 服裝辨識開啟後，未通過設定的 PPE 條件，不產生臉辨資料。
                     if clothes_gate_required and (not clothes_gate_pass or face_too_small_for_recognition):
@@ -374,7 +376,7 @@ class Detector:
                     if box is not None:
                         # 正常流程 (Gaze, Update State)
                         g_pass, g_msg, g_pose, g_ear = self.mp_handler.check_gaze(
-                            0)
+                            0, head_pose=filters["head_pose"], gaze=filters["gaze"])
                         self.system.state.gaze_status[self.frame_num] = (
                             g_pass, g_msg, g_pose, g_ear)
                         self.system.state.head_pose[self.frame_num] = g_pose
@@ -1406,7 +1408,7 @@ class Comparison:
     def _handle_gray_zone_before_success(
             self, predicted_id, confidence, z_score, gap, is_in_candidates,
             quality_metrics, frame, packet_meta, box, camera_name,
-            min_face_threshold, now):
+            min_face_threshold, now, *, z_score_passed=None):
         if predicted_id in ("None", "__VISITOR__") or not is_in_candidates:
             if self.gray_zone_state is not None:
                 self._save_gray_zone_potential_miss(
@@ -1420,7 +1422,7 @@ class Comparison:
 
         is_gray_zone = (
             self.GRAY_ZONE_CONF_LOW <= confidence < self.GRAY_ZONE_CONF_HIGH and
-            z_score >= Z_SCORE_THRESHOLD and
+            (z_score >= Z_SCORE_THRESHOLD if z_score_passed is None else z_score_passed) and
             gap >= 0.03
         )
 
@@ -1478,7 +1480,8 @@ class Comparison:
             f"seen={int(state.get('seen_count', 0))}, elapsed={elapsed:.2f}s")
         return False
 
-    def check_face_quality(self, box, points, frame_w, frame_h, gaze_status, *, clothes_active=False):
+    def check_face_quality(self, box, points, frame_w, frame_h, gaze_status, *,
+                           clothes_active=False, filters=None):
         """
         評估人臉品質並計算懲罰係數。
 
@@ -1486,6 +1489,9 @@ class Comparison:
         quality_score (float): 1.0 代表完美，0.0 代表未達標
         msg (str): 詳細的評估訊息
         """
+        if filters is None:
+            filters = recognition_filters(CONFIG)
+
         # ---------------------------------------------------------
         # 1. 畫面置中檢查 (Center Alignment) - UI 需求
         # ---------------------------------------------------------
@@ -1519,7 +1525,7 @@ class Comparison:
             'yaw_check': 'Pass'
         }
 
-        if offset > limit_offset:
+        if filters["center"] and offset > limit_offset:
             return 0.0, f"未置中 (偏離 {offset:.1f}px > 容許 {limit_offset:.1f}px)", metrics
 
         # ---------------------------------------------------------
@@ -1527,13 +1533,14 @@ class Comparison:
         # ---------------------------------------------------------
         top_clip_ratio = max(0.0, -float(box[1])) / float(face_h)
         metrics['top_clip_ratio'] = float(top_clip_ratio)
-        if face_w > 500 and top_clip_ratio > 0.05:
+        if filters["visibility"] and face_w > 500 and top_clip_ratio > 0.05:
             return 0.0, f"臉部未完整露出 (FaceBoundaryClipped Top {top_clip_ratio:.2f})", metrics
 
-        for i, p in enumerate(points):
-            if p[0] < margin or p[0] > frame_w - margin or \
-               p[1] < margin or p[1] > frame_h - margin:
-                return 0.0, f"特徵點被切除/遮擋 (點{i}座標 {p} 超出邊界)", metrics
+        if filters["visibility"]:
+            for i, p in enumerate(points):
+                if (p[0] < margin or p[0] > frame_w - margin or
+                        p[1] < margin or p[1] > frame_h - margin):
+                    return 0.0, f"特徵點被切除/遮擋 (點{i}座標 {p} 超出邊界)", metrics
 
         # ---------------------------------------------------------
         # 2.5 夕陽/強光檢查 (Sunset/Overexposure) - [2026-02-07 Feature]
@@ -1548,12 +1555,12 @@ class Comparison:
                 quality_low_light_metrics = analyze_low_light(frame_to_use, box)
                 metrics['quality_low_light'] = quality_low_light_metrics
 
-                if ENABLE_SUNSET_FILTER and is_sunset_condition(frame_to_use, box, points):
+                if filters["sunset"] and is_sunset_condition(frame_to_use, box, points):
                     return 0.0, "光線直射 (Sunset Mode)", metrics
 
                 blur_metrics = analyze_face_blur(frame_to_use, box)
                 metrics['face_blur'] = blur_metrics
-                if blur_metrics.get("is_blur", False):
+                if filters["blur"] and blur_metrics.get("is_blur", False):
                     return 0.0, "影像模糊 (BlurFace)", metrics
 
         # ---------------------------------------------------------
@@ -1595,7 +1602,7 @@ class Comparison:
                     pitch) > 20) or abs(roll) > 20
                 metrics['is_bad_pose'] = is_bad_pose
 
-                if abs(yaw) > 23.5 and face_w > 430:
+                if filters["head_pose"] and abs(yaw) > 23.5 and face_w > 430:
                     return 0.0, f"未正視鏡頭 (SideFaceGeometry Yaw:{yaw:.1f})", metrics
 
                 low_light_side_face = (
@@ -1616,10 +1623,10 @@ class Comparison:
                         )
                     )
                 )
-                if low_light_side_face:
+                if filters["head_pose"] and low_light_side_face:
                     return 0.0, f"未正視鏡頭 (LowLightSideFace Yaw:{yaw:.1f})", metrics
 
-                if not is_looking:
+                if (filters["gaze"] or filters["head_pose"]) and not is_looking:
                     return 0.0, f"{gaze_msg}", metrics
 
                 # [2026-05-04 Fix v2] 極端姿態硬攔截
@@ -1628,9 +1635,9 @@ class Comparison:
                 # is_bad_pose (yaw>25) 仍保留用於辨識階段提高 confidence 門檻。
                 is_extreme_pose = abs(yaw) > 30 or abs(
                     pitch) > 25 or abs(roll) > 25
-                if is_extreme_pose:
+                if filters["head_pose"] and is_extreme_pose:
                     return 0.0, f"姿態不良 (Yaw:{yaw:.1f}° Pitch:{pitch:.1f}° Roll:{roll:.1f}°)", metrics
-            else:
+            elif filters["gaze"] or filters["head_pose"]:
                 # [2026-01-11 Fix] 若無 Gaze 狀態 (可能因 Race Condition 被清空)，嚴格禁止放行
                 return 0.0, "Gaze Status Missing", metrics
 
@@ -1653,7 +1660,7 @@ class Comparison:
 
             # 1. 極端低頭過濾 (絕對死線)
             # 殺死 9 張極端低頭測試照 (V < 0.35)
-            if v_ratio < 0.35:
+            if filters["vertical_geometry"] and v_ratio < 0.35:
                 metrics['pitch_check'] = 'Fail (Extreme Low)'
                 return 0.0, f"低頭 (V-Ratio: {v_ratio:.2f} < 0.35)", metrics
 
@@ -1662,7 +1669,7 @@ class Comparison:
             # - 蔡準庭帽子照 (V=0.403, EAR=0.213) -> 符合雙重條件 -> KILL
             # - 楊昌裕 (V=0.47, EAR=0.10) -> V正常 -> PASS
             # - 林文明 (V=0.40, EAR=0.26) -> EAR正常 -> PASS
-            if v_ratio < 0.42:
+            if filters["vertical_geometry"] and v_ratio < 0.42:
                 # [2026-01-26 Refactor] Use pre-extracted EAR
                 if current_ear < 0.22:
                     metrics['pitch_check'] = 'Fail (Combo Low+Cover)'
@@ -1672,7 +1679,7 @@ class Comparison:
             # 根因：當人抬頭或仰頭使眼睛離開畫面時，v_ratio 會異常升高。
             # 正常 v_ratio 範圍 0.8~1.2。
             # [校正] 門檻從 1.5 提升至 1.6 (v=1.52 實測為正常人臉)。
-            if v_ratio > 1.6:
+            if filters["vertical_geometry"] and v_ratio > 1.6:
                 metrics['pitch_check'] = 'Fail (Eyes Out of Frame)'
                 return 0.0, f"抬頭/眼睛超出畫面 (V-Ratio: {v_ratio:.2f} > 1.6)", metrics
 
@@ -1707,9 +1714,9 @@ class Comparison:
         # 層 2：0.10 ≤ EAR < 0.15 且 v_ratio < 0.60 → 閉眼+低頭 combo
         #   根因：13;27;24 (EAR=0.139, v=0.44) 需被攔截
         #   避免誤殺：11;20;43 陳志杰 (EAR=0.12, v_ratio 正常~0.8+) 不受影響
-        if current_ear < 0.11:
+        if filters["eye_closure"] and current_ear < 0.11:
             return 0.0, f"眼睛閉合 (EAR: {current_ear:.4f} < 0.11)", metrics
-        if current_ear < 0.15 and v_ratio < 0.60:
+        if filters["eye_closure"] and current_ear < 0.15 and v_ratio < 0.60:
             return 0.0, f"眼睛閉合+低頭 (EAR: {current_ear:.4f} < 0.15 & V-Ratio: {v_ratio:.2f} < 0.60)", metrics
 
         # ---------------------------------------------------------
@@ -1736,7 +1743,7 @@ class Comparison:
         # 4. [2026-04-14 Fix] 計算連續姿態降權 (Continuous Score Penalty)
         # ---------------------------------------------------------
         quality_score = 1.0
-        if 'yaw' in metrics and 'pitch' in metrics:
+        if filters["pose_penalty"] and 'yaw' in metrics and 'pitch' in metrics:
             yaw = metrics['yaw']
             pitch = metrics['pitch']
             roll = metrics.get('roll_angle', 0.0)
@@ -1867,8 +1874,10 @@ class Comparison:
             # 檢查臉部大小是否足夠
             face_width = _box[2] - _box[0]
             min_face_threshold = self.system.state.min_face[self.frame_num]
+            filters = recognition_filters(CONFIG)
             low_light_metrics = analyze_low_light(_frame, _box)
-            low_light_enhanced = bool(low_light_metrics.get("too_dark", False))
+            low_light_enhanced = filters["low_light_enhancement"] and bool(
+                low_light_metrics.get("too_dark", False))
             recognition_frame = enhance_low_light_frame(_frame) if low_light_enhanced else _frame
 
             # --- 統計: 記錄人臉寬度分佈 (每 10px 為一個區間) ---
@@ -1909,7 +1918,7 @@ class Comparison:
                 pass
 
             # 夜間強力過濾
-            if is_night_mode and current_face_vec is not None:
+            if filters["night_prefilter"] and is_night_mode and current_face_vec is not None:
                 if self.system.state.ann_index and self.system.state.ann_index.index is not None and self.system.state.ann_index.index.ntotal > 0:
                     dists, _ = self.system.state.ann_index.search(
                         current_face_vec, k=1)
@@ -1924,7 +1933,7 @@ class Comparison:
                  < self.DISPLAY_STATE_HOLD_SECONDS)
             )
 
-            if face_width < min_face_threshold:
+            if filters["min_face"] and face_width < min_face_threshold:
                 if self.display_state['person_id'] != 'None' and not is_staff_displaying:
                     self._update_display_state('None')
 
@@ -1959,7 +1968,7 @@ class Comparison:
 
                 continue
 
-            if face_width >= CONFIG["max_face"]:
+            if filters["max_face"] and face_width >= CONFIG["max_face"]:
                 if not is_staff_displaying:
                     self.system.state.hint_text[self.frame_num] = "請稍微後退"
                     self._say_hint(
@@ -1972,7 +1981,7 @@ class Comparison:
             # 檢查人臉品質 (同步版)
             quality_score, quality_msg, quality_metrics = self.check_face_quality(
                 _box, _points, frame_w, frame_h, _gaze_status,
-                clothes_active=_packet_meta.get("clothes_active", False))
+                clothes_active=_packet_meta.get("clothes_active", False), filters=filters)
             quality_metrics["low_light"] = low_light_metrics
             quality_metrics["low_light_enhanced"] = low_light_enhanced
 
@@ -2132,8 +2141,8 @@ class Comparison:
                             else:
                                 required_conf = self.CONFIDENCE_THRESHOLD
 
-                            # Strict Filter: Must pass BOTH thresholds
-                            if s_final >= required_conf and z >= Z_SCORE_THRESHOLD:
+                            # Minimum similarity is always required.
+                            if s_final >= required_conf and (not filters["z_score"] or z >= Z_SCORE_THRESHOLD):
                                 candidates.append({
                                     'id': pid,
                                     'raw': s_raw,
@@ -2217,7 +2226,7 @@ class Comparison:
                             abs(quality_metrics.get('roll_angle', 0.0)) > 8
                         )
                         motion_blur_quality_reject = (
-                            face_width >= 500 and
+                            filters["motion_blur"] and face_width >= 500 and
                             80 <= face_blur_metrics.get('laplacian', 999) < 145 and
                             face_blur_metrics.get('tenengrad', 99999) < 1500 and
                             abs(quality_metrics.get('yaw', 0.0)) > 15 and
@@ -2247,7 +2256,7 @@ class Comparison:
                                 now, camera_name, "MotionBlurQuality",
                                 confidence, z_score, gap)
                             continue
-                        if (
+                        if filters["adaptive_gap"] and (
                             low_texture_ambiguous or
                             mid_texture_ambiguous or
                             side_face_ambiguous or
@@ -2274,7 +2283,7 @@ class Comparison:
                             quality_metrics['motion_blur_weak_separation'] = bool(
                                 motion_blur_weak_separation)
 
-                        if not top2_same_id and gap < gap_threshold:
+                        if filters["gap"] and not top2_same_id and gap < gap_threshold:
                             LOGGER.info(
                                 f"[{camera_name}][Gap過濾] 分數過於接近 (Gap: {gap:.4f} < {gap_threshold}) - 拒絕辨識")
                             if eye_closed_ambiguous:
@@ -2344,7 +2353,7 @@ class Comparison:
                             # [2026-05-04] Stranger Rejection: Per-Person Enrollment Baseline Check
                             # If the winner's score is below their personal threshold,
                             # the face is more likely a stranger than a registered person.
-                            if is_in_candidates:
+                            if filters["enrollment_baseline"]:
                                 baselines = getattr(
                                     self.system.state.ann_index, 'enrollment_baselines', {})
                                 personal_thresh = baselines.get(best_match_id)
@@ -2401,8 +2410,9 @@ class Comparison:
 
             # [2026-01-11 Fix] 補回遺漏的 Log 訊息定義
             quality_rating = "Low Confidence"
+            z_score_passed = not filters["z_score"] or z_score >= Z_SCORE_THRESHOLD
             if confidence >= final_required_conf:
-                if z_score >= Z_SCORE_THRESHOLD:
+                if z_score_passed:
                     quality_rating = "Reliable"
                 else:
                     quality_rating = "Ambiguous (Low Z)"
@@ -2413,17 +2423,21 @@ class Comparison:
             log_msg += light_msg
             LOGGER.info(log_msg)
 
-            gray_zone_allows_success = self._handle_gray_zone_before_success(
-                predicted_id, confidence, z_score, gap, is_in_candidates,
-                quality_metrics, frame_curr, _packet_meta, _box,
-                camera_name, min_face_threshold, now)
+            if filters["gray_zone"]:
+                gray_zone_allows_success = self._handle_gray_zone_before_success(
+                    predicted_id, confidence, z_score, gap, is_in_candidates,
+                    quality_metrics, frame_curr, _packet_meta, _box,
+                    camera_name, min_face_threshold, now, z_score_passed=z_score_passed)
+            else:
+                self._clear_gray_zone_state()
+                gray_zone_allows_success = True
             if not gray_zone_allows_success:
                 self.system.state.same_people[self.frame_num] = 0.0
                 self.system.state.success_snapshot[self.frame_num] = None
                 self.system.state.success_metadata[self.frame_num] = None
                 continue
 
-            if is_in_candidates and predicted_id != "None" and confidence >= final_required_conf and z_score >= Z_SCORE_THRESHOLD:
+            if is_in_candidates and predicted_id != "None" and confidence >= final_required_conf and z_score_passed:
                 if self.system.state.same_class[self.frame_num] != predicted_id:
                     success_meta = self.system.state.success_metadata[self.frame_num]
                     if not self._success_gate_passes_before_action(success_meta, frame_curr):
@@ -2483,7 +2497,7 @@ class Comparison:
                     fail_reasons.append("NotCandidate")
                 if confidence < final_required_conf:
                     fail_reasons.append("LowConfidence")
-                if z_score < Z_SCORE_THRESHOLD:
+                if not z_score_passed:
                     fail_reasons.append("LowZScore")
                 self._show_unrecognized_hint(
                     now, camera_name,

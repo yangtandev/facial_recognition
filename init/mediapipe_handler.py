@@ -221,7 +221,7 @@ class MediaPipeHandler:
             return angle
         return normalize_to_zero(np.degrees(x)), normalize_to_zero(np.degrees(y)), normalize_to_zero(np.degrees(z))
 
-    def check_gaze(self, index=0):
+    def check_gaze(self, index=0, *, head_pose=True, gaze=True):
         if not hasattr(self, 'last_results') or not self.last_results.multi_face_landmarks:
             return True, "No Data", (0, 0, 0), 0.0
         landmarks = self.last_results.multi_face_landmarks[index]
@@ -254,27 +254,27 @@ class MediaPipeHandler:
         
         # 2. 垂直判定 (Chin Policy) - 優先順序最高，攔截微小偏移
         # [2026-02-01 Enable] 恢復姿態過濾以攔截仰頭誤判 (如 09:23:30 案例 Pitch=31.6)
-        if pitch > pitch_up_limit:
+        if head_pose and pitch > pitch_up_limit:
             return False, f"抬頭 (Pitch:{pitch:.1f} > {pitch_up_limit})", pose_tuple, ear
             
-        if pitch < pitch_down_limit:
+        if head_pose and pitch < pitch_down_limit:
             return False, f"低頭 (Pitch:{pitch:.1f} < {pitch_down_limit})", pose_tuple, ear
 
         # 3. 側臉與歪頭判定 (Yaw/Roll)
         # [2026-04-14 Enable] 側臉過濾放寬至 28 度，避免誤殺 (Yaw > 28, Roll > 20)
-        if abs(yaw) > 28 or abs(roll) > 20:
+        if head_pose and (abs(yaw) > 28 or abs(roll) > 20):
             return False, f"未正視鏡頭 (Yaw:{yaw:.1f}, Roll:{roll:.1f})", pose_tuple, ear
 
         gaze_diff = abs(l_h - r_h)
 
         # 4. 眼睛視線判定 (斜視 - 瞬時攔截)
         # [2026-05-26] Diff 0.20~0.23 can still be frontal and recognizable.
-        if gaze_diff > 0.23 or not (0.25 < s_avg_h < 0.75):
+        if gaze and (gaze_diff > 0.23 or not (0.25 < s_avg_h < 0.75)):
             return False, f"斜視 (Diff: {gaze_diff:.2f})", pose_tuple, ear
             
         # [2026-01-26 New] 組合過濾 (Combo Check)
         # 針對灰色地帶：瞇眼 (EAR<0.10) 且 微斜視 (Diff>0.15) -> 視為特徵不穩
-        if ear < 0.10 and gaze_diff > 0.15:
+        if gaze and ear < 0.10 and gaze_diff > 0.15:
             return False, f"眼神不穩 (EAR:{ear:.2f} & Diff:{gaze_diff:.2f})", pose_tuple, ear
         
         # 回傳增加 ear 欄位

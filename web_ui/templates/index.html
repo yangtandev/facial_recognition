@@ -75,6 +75,17 @@
 				margin-right: 10px;
 			}
 
+			.recognition-filters label {
+				display: flex;
+				align-items: center;
+				min-height: 44px;
+			}
+
+			.recognition-filters p {
+				margin: 0 0 8px 1.75rem;
+				font-size: 0.9em;
+			}
+
 			/* Schedule Table */
 			table {
 				width: 100%;
@@ -286,6 +297,13 @@
 							/>除錯模式</label
 						>
 					</div>
+					<fieldset class="recognition-filters">
+						<legend>辨識過濾</legend>
+						{% for key, (label, default, description) in recognition_filter_options.items() %}
+						<label><input type="checkbox" name="recognition_filters.{{ key }}" aria-describedby="filter-help-{{ key }}"{% if default %} checked{% endif %} />{{ label }}</label>
+						<p id="filter-help-{{ key }}">{{ description }}</p>
+						{% endfor %}
+					</fieldset>
 				</div>
 
 				<!-- Schedule -->

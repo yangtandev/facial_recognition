@@ -5,6 +5,7 @@ import subprocess
 import signal
 from ota.core import save_config
 from init.ppe import CLOTHES_GATE_MODES, DEFAULT_CLOTHES_GATE_MODE
+from setting.build_config import RECOGNITION_FILTERS, recognition_filters
 
 app = Flask(__name__)
 app.secret_key = 'facial_recognition_secret_key_2026'
@@ -39,7 +40,7 @@ def add_header(response):
 def index():
     if not session.get('logged_in'):
         return render_template('login.html')
-    return render_template('index.html')
+    return render_template('index.html', recognition_filter_options=RECOGNITION_FILTERS)
 
 
 @app.route('/login', methods=['POST'])
@@ -56,7 +57,9 @@ def login():
 def get_config():
     if not session.get('logged_in'):
         return jsonify({"error": "Unauthorized"}), 401
-    return jsonify(load_config())
+    config = load_config()
+    config["recognition_filters"] = recognition_filters(config)
+    return jsonify(config)
 
 
 @app.route('/api/config', methods=['POST'])
@@ -65,6 +68,12 @@ def update_config():
         return jsonify({"error": "Unauthorized"}), 401
     try:
         new_config = request.json
+        filters = new_config.get("recognition_filters", {})
+        if not isinstance(filters, dict) or any(
+            key not in RECOGNITION_FILTERS or not isinstance(value, bool)
+            for key, value in filters.items()
+        ):
+            return jsonify({"success": False, "message": "辨識過濾設定須為有效的開關。"}), 400
         if new_config.get("Clothes_gate_mode", DEFAULT_CLOTHES_GATE_MODE) not in CLOTHES_GATE_MODES:
             return jsonify({"success": False, "message": "服裝通過條件須選擇只需安全帽或安全帽＋反光背心。"}), 400
 

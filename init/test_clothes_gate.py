@@ -23,7 +23,7 @@ from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, camera_che
                       required_clothes_classes)
 from init.ppe_trace_summary import summarize
 from ota.core import migrate_config
-from setting.build_config import default_config, merge_config
+from setting.build_config import default_config, merge_config, recognition_filters
 from ui.config_window import ConfigWindow
 from ui.user_show import MainWindow
 from web_ui import app as web
@@ -33,6 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def method(path, class_name, method_name, namespace):
     """Load the actual method without starting main's GUI, cameras or warmup."""
+    namespace.setdefault("CONFIG", {})
+    namespace.setdefault("recognition_filters", recognition_filters)
     tree = ast.parse((ROOT / path).read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
     node = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
@@ -231,7 +233,7 @@ class ClothesModelTest(unittest.TestCase):
         detector = SimpleNamespace(
             system=system, frame_num=0, stop_threads=False, do_clothes=True,
             frame_packet_id=0, TIMEZONE=timezone.utc,
-            mp_handler=SimpleNamespace(detect=face_detection, check_gaze=lambda _: (True, "", None, None)),
+            mp_handler=SimpleNamespace(detect=face_detection, check_gaze=Mock(return_value=(True, "", None, None))),
             _is_entry_active=lambda: True, _clothes_gate_required=lambda: True,
             last_clothes_observation=None, last_clothes_gate_block_log_time=0.,
             last_clothes_hint_speak_time=0., clothes_hint_cooldown_seconds=2., _say_hint=Mock())
@@ -601,6 +603,53 @@ class ClothesSettingsTest(unittest.TestCase):
                         self.assertEqual(mode, json.loads(path.read_text())["Clothes_gate_mode"])
                 finally:
                     window.close()
+
+    def test_filter_settings_roundtrip_between_desktop_and_web(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            legacy = {key: value for key, value in default_config.items() if key != "recognition_filters"}
+            path.write_text(json.dumps(legacy))
+            with patch("ui.config_window.CONFIG_PATH", str(path)), patch.object(web, "CONFIG_PATH", str(path)):
+                client = web.app.test_client()
+                with client.session_transaction() as session:
+                    session["logged_in"] = True
+                self.assertIn(b'name="recognition_filters.eye_closure"', client.get("/").data)
+                cfg = client.get("/api/config").json
+                self.assertTrue(cfg["recognition_filters"]["eye_closure"])
+                self.assertFalse(cfg["recognition_filters"]["sunset"])
+                cfg["recognition_filters"]["eye_closure"] = False
+                self.assertTrue(client.post("/api/config", json=cfg).json["success"])
+                window = ConfigWindow()
+                try:
+                    self.assertFalse(window.filter_checks["eye_closure"].isChecked())
+                    window.filter_checks["sunset"].setChecked(True)
+                    with patch.object(window, "restart_system"):
+                        window.save_config()
+                    stored = client.get("/api/config").json["recognition_filters"]
+                    self.assertTrue(stored["sunset"])
+                    self.assertFalse(stored["eye_closure"])
+                    cfg["recognition_filters"]["eye_closure"] = "false"
+                    self.assertEqual(400, client.post("/api/config", json=cfg).status_code)
+                    self.assertEqual(stored, client.get("/api/config").json["recognition_filters"])
+                finally:
+                    window.close()
+
+    def test_pose_and_eye_filters_can_be_disabled_independently(self):
+        check = method("init/model.py", "Comparison", "check_face_quality", {
+            "recognition_roi_bounds": recognition_roi_bounds})
+        comparator = SimpleNamespace(frame_num=0, system=SimpleNamespace(
+            state=SimpleNamespace(frame_mtcnn=[None])))
+        box = [400, 100, 900, 600]
+        points = [[500, 250], [800, 250], [650, 350], [550, 450], [750, 450]]
+        gaze = (True, "Pass", (0, 24, 0), 0.08)
+        filters = recognition_filters({})
+        self.assertIn("SideFaceGeometry", check(comparator, box, points, 1300, 800, gaze, filters=filters)[1])
+        filters["head_pose"] = False
+        self.assertIn("眼睛閉合", check(comparator, box, points, 1300, 800, gaze, filters=filters)[1])
+        filters["eye_closure"] = False
+        score, msg, _ = check(comparator, box, points, 1300, 800, gaze, filters=filters)
+        self.assertEqual("Pass", msg)
+        self.assertLess(score, 1.0)
 
     def test_helmet_only_shows_both_icons_and_checks_them_together(self):
         config = {"Clothes_gate_mode": "helmet_only"}

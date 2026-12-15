@@ -1,6 +1,40 @@
 import json
 import os
 
+# (顯示名稱, 舊版預設, 說明)
+RECOGNITION_FILTERS = {
+    "center": ("人臉置中", True, "臉部中心超出辨識區時拒絕辨識。"),
+    "min_face": ("最小臉寬", True, "低於該路設定的最小臉寬時拒絕辨識。"),
+    "max_face": ("最大臉寬", True, "達到共用的最大臉寬時拒絕辨識，並提示後退。"),
+    "visibility": ("臉部與特徵點邊界", True, "臉部裁切過多或特徵點太靠近畫面邊緣時拒絕辨識。"),
+    "sunset": ("強光直射", False, "偵測到臉部因強光直射而過曝時拒絕辨識。"),
+    "blur": ("影像模糊", True, "臉部紋理和邊緣符合模糊條件時拒絕辨識。"),
+    "head_pose": ("頭部姿態", True, "低頭、抬頭、轉頭或歪頭超過限制時拒絕辨識。"),
+    "gaze": ("斜視與視線不穩", True, "視線偏離鏡頭或雙眼視線差異過大時拒絕辨識。"),
+    "vertical_geometry": ("眼鼻口比例", True, "眼、鼻、嘴的垂直比例異常時拒絕辨識。"),
+    "eye_closure": ("閉眼", True, "眼睛閉合，或眼睛半閉又低頭時拒絕辨識。"),
+    "pose_penalty": ("姿態降分", True, "依頭部偏離正面的角度調低比對分數。"),
+    "low_light_enhancement": ("低光影像增強", True, "臉部偏暗時先提亮影像，再提取特徵。"),
+    "night_prefilter": ("夜間相似度預篩（18:00–06:00）", True, "台灣時間夜間，最高相似度過低時提前停止比對。"),
+    "motion_blur": ("移動模糊拒絕", True, "臉部清晰度與頭部角度符合移動模糊條件時拒絕辨識。"),
+    "z_score": ("候選人 Z 分數門檻", True, "候選人分數須明顯高於整體候選分數。"),
+    "gap": ("候選人分數差（Gap）", True, "前兩名分數差距不足時拒絕辨識。"),
+    "adaptive_gap": ("依畫質提高分數差門檻", True, "畫質或姿態有疑慮時要求更大分差，須搭配 Gap 開啟。"),
+    "enrollment_baseline": ("陌生人拒絕（個人基準分數）", True, "最佳候選人低於自己的建檔基準時，判為訪客。"),
+    "gray_zone": ("灰區等待確認", True, "分數落在灰區時，等待後續畫面確認身分。"),
+}
+
+
+def recognition_filters(config):
+    configured = config.get("recognition_filters", {})
+    if not isinstance(configured, dict):
+        configured = {}
+    return {
+        key: configured[key] if isinstance(configured.get(key), bool) else default
+        for key, (_, default, _) in RECOGNITION_FILTERS.items()
+    }
+
+
 # 預設的設定資料
 default_config = {
     "ip_set": {
@@ -60,6 +94,7 @@ default_config = {
     "Clothes_gate_hold_seconds": 2.0,
     "min_face": 450,
     "max_face": 700,
+    "recognition_filters": recognition_filters({}),
     "test_mod": False,
     "auto_open": True,
     "full_screen": False,

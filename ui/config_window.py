@@ -16,6 +16,7 @@ from ui import styles
 from ui.window_title import LargeTitleBar
 from ota.core import save_config
 from init.ppe import clothes_gate_mode
+from setting.build_config import RECOGNITION_FILTERS, recognition_filters
 
 # 設定檔路徑
 CONFIG_PATH = os.path.join(os.path.dirname(
@@ -332,8 +333,14 @@ class ConfigWindow(QWidget):
         layout.addStretch(1)
 
     def init_tab_recognition(self):
+        scroll_area = QScrollArea()
+        scroll_area.setWidgetResizable(True)
+        content = QWidget()
+        scroll_area.setWidget(content)
+        self.tab_recognition.setLayout(QVBoxLayout())
+        self.tab_recognition.layout().addWidget(scroll_area)
         layout = QVBoxLayout()
-        self.tab_recognition.setLayout(layout)
+        content.setLayout(layout)
 
         group_face, form_face = self.create_form_group("人臉辨識參數")
 
@@ -363,6 +370,23 @@ class ConfigWindow(QWidget):
         form_face.addRow("", self.chk_debug)
 
         layout.addWidget(group_face)
+
+        group_filters, form_filters = self.create_form_group("辨識過濾")
+        self.filter_checks = {}
+        for key, (label, default, description) in RECOGNITION_FILTERS.items():
+            checkbox = QCheckBox(label)
+            checkbox.setChecked(default)
+            checkbox.setAccessibleDescription(description)
+            self.filter_checks[key] = checkbox
+            detail = QLabel(description)
+            detail.setWordWrap(True)
+            detail.setStyleSheet("font-weight: normal;")
+            row = QVBoxLayout()
+            row.setSpacing(2)
+            row.addWidget(checkbox)
+            row.addWidget(detail)
+            form_filters.addRow(row)
+        layout.addWidget(group_filters)
         layout.addStretch(1)
 
     def init_tab_schedule(self):
@@ -539,6 +563,8 @@ class ConfigWindow(QWidget):
             self.min_face_global.setValue(int(cfg.get("min_face", 100)))
             self.max_face.setValue(int(cfg.get("max_face", 700)))
             self.chk_debug.setChecked(cfg.get("test_mod", False))
+            for key, enabled in recognition_filters(cfg).items():
+                self.filter_checks[key].setChecked(enabled)
 
             # min_face for in/out (Fallback to global if not set)
             inc = cfg.get("inCamera", {})
@@ -639,6 +665,9 @@ class ConfigWindow(QWidget):
             cfg["min_face"] = self.min_face_global.value()
             cfg["max_face"] = self.max_face.value()
             cfg["test_mod"] = self.chk_debug.isChecked()
+            cfg["recognition_filters"] = {
+                key: checkbox.isChecked() for key, checkbox in self.filter_checks.items()
+            }
 
             if "inCamera" not in cfg:
                 cfg["inCamera"] = {}

@@ -15,6 +15,7 @@ from init.hazard_notice import HazardNoticeState
 from init.ppe import (camera_checks_clothes, clothes_person_class, recognition_roi_bounds,
                       required_clothes_classes)
 from init.model import Detector, Comparison
+from setting.build_config import recognition_filters
 import init.model  # [2026-02-06 Fix] Import module for config syncing
 from init.camera import VideoCapture
 import datetime
@@ -448,9 +449,10 @@ class CameraSystem:
     def show_main(self):
         show_img = self.show_frame.copy()
         clothes_active = camera_checks_clothes(CONFIG, self.frame_num) and self._is_entry_active()
-        left, right = recognition_roi_bounds(show_img.shape[1], clothes_active=clothes_active)
-        show_img[:, :left] = cv2.convertScaleAbs(show_img[:, :left], alpha=0.9)
-        show_img[:, right:] = cv2.convertScaleAbs(show_img[:, right:], alpha=0.9)
+        if recognition_filters(CONFIG)["center"]:
+            left, right = recognition_roi_bounds(show_img.shape[1], clothes_active=clothes_active)
+            show_img[:, :left] = cv2.convertScaleAbs(show_img[:, :left], alpha=0.9)
+            show_img[:, right:] = cv2.convertScaleAbs(show_img[:, right:], alpha=0.9)
         show_img = cv2.resize(show_img, self.img1_size)
         show_img = cv2.cvtColor(show_img, cv2.COLOR_BGR2RGB)
         h, w, ch = show_img.shape
@@ -1416,6 +1418,10 @@ class FaceRecognitionSystem:
         self.state.ann_index.build(self.state.features_dict)
 
     def setup_cameras(self):
+        LOGGER.info(
+            f"[辨識過濾設定] min_face={self.state.min_face}, max_face={CONFIG.get('max_face')}, "
+            f"filters={json.dumps(recognition_filters(CONFIG), sort_keys=True)}"
+        )
         ips = [CONFIG["cameraIP"]["in_camera"],
                CONFIG["cameraIP"]["out_camera"]]
         n = 2 if ips[0] != ips[1] else 1
