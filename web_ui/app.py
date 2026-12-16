@@ -3,9 +3,9 @@ import os
 import json
 import subprocess
 import signal
-from ota.core import save_config
+from ota.core import overlay_config, save_config
 from init.ppe import CLOTHES_GATE_MODES, DEFAULT_CLOTHES_GATE_MODE
-from setting.build_config import RECOGNITION_FILTERS, recognition_filters
+from setting.build_config import RECOGNITION_FILTERS, face_width_percentages, recognition_filters
 
 app = Flask(__name__)
 app.secret_key = 'facial_recognition_secret_key_2026'
@@ -59,6 +59,12 @@ def get_config():
         return jsonify({"error": "Unauthorized"}), 401
     config = load_config()
     config["recognition_filters"] = recognition_filters(config)
+    in_min, out_min, maximum = face_width_percentages(config)
+    config.setdefault("inCamera", {})["min_face_percent"] = in_min
+    config.setdefault("outCamera", {})["min_face_percent"] = out_min
+    config["max_face_percent"] = maximum
+    config.pop("min_face_percent", None)
+    config.pop("test_mod", None)
     return jsonify(config)
 
 
@@ -68,6 +74,8 @@ def update_config():
         return jsonify({"error": "Unauthorized"}), 401
     try:
         new_config = request.json
+        if not isinstance(new_config, dict):
+            return jsonify({"success": False, "message": "設定必須為 JSON 物件。"}), 400
         filters = new_config.get("recognition_filters", {})
         if not isinstance(filters, dict) or any(
             key not in RECOGNITION_FILTERS or not isinstance(value, bool)
@@ -77,11 +85,18 @@ def update_config():
         if new_config.get("Clothes_gate_mode", DEFAULT_CLOTHES_GATE_MODE) not in CLOTHES_GATE_MODES:
             return jsonify({"success": False, "message": "服裝通過條件須選擇只需安全帽或安全帽＋反光背心。"}), 400
 
+        for key in ("inCamera", "outCamera"):
+            camera = new_config.get(key)
+            if isinstance(camera, dict) and "min_face_percent" in camera and camera["min_face_percent"] is None:
+                return jsonify({"success": False, "message": "請輸入入口及出口的最小臉寬百分比。"}), 400
+        face_width_percentages(overlay_config(load_config(), new_config))
         save_config_file(new_config)
 
         return jsonify({"success": True})
     except BlockingIOError:
         return jsonify({"success": False, "message": "OTA 驗收期間暫停設定寫入，請稍後再試。"}), 409
+    except ValueError as e:
+        return jsonify({"success": False, "message": str(e)}), 400
     except Exception as e:
         return jsonify({"success": False, "message": str(e)})
 

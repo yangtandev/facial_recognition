@@ -39,11 +39,11 @@
     },
     "inCamera": {
       "close": false,
-      "min_face": 300
+      "min_face_percent": null
     },
     "outCamera": {
       "close": false,
-      "min_face": 300
+      "min_face_percent": null
     },
     "door": "0",
     "Schedule": {
@@ -69,8 +69,7 @@
     "Clothes_model_helmet_class": 0,
     "Clothes_model_vest_class": 4,
     "Clothes_gate_hold_seconds": 2.0,
-    "min_face": 450,
-    "max_face": 700,
+    "max_face_percent": 36,
     "recognition_filters": {
       "center": true,
       "min_face": true,
@@ -92,7 +91,6 @@
       "enrollment_baseline": true,
       "gray_zone": true
     },
-    "test_mod": false,
     "auto_open": true,
     "full_screen": false,
     "excel_api_enabled": false,

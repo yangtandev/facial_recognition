@@ -23,7 +23,7 @@ from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, camera_che
                       required_clothes_classes)
 from init.ppe_trace_summary import summarize
 from ota.core import migrate_config
-from setting.build_config import default_config, merge_config, recognition_filters
+from setting.build_config import default_config, face_width_limits, merge_config, recognition_filters, update_config_file
 from ui.config_window import ConfigWindow
 from ui.user_show import MainWindow
 from web_ui import app as web
@@ -35,6 +35,7 @@ def method(path, class_name, method_name, namespace):
     """Load the actual method without starting main's GUI, cameras or warmup."""
     namespace.setdefault("CONFIG", {})
     namespace.setdefault("recognition_filters", recognition_filters)
+    namespace.setdefault("face_width_limits", face_width_limits)
     tree = ast.parse((ROOT / path).read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
     node = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
@@ -79,22 +80,33 @@ class ClothesGateTest(unittest.TestCase):
             self.assertEqual([True, False, False], self.system.state.clothes)
             self.assertEqual(0, self.system.state.clothes_gate_time)
 
-    def test_icons_show_each_confirmed_item_even_during_gate_hold(self):
-        config = {"Clothes_gate_mode": "helmet_and_vest", "Clothes_gate_hold_seconds": 5}
-        show = method("main.py", "CameraSystem", "show_save", {
-            "QPixmap": lambda path: Path(path).name, "main_path": str(ROOT),
-            "CONFIG": config,
-            "clothes_requires_vest": clothes_requires_vest})
-        self.system.state.clothes_display_suppressed = [False]
-        camera = SimpleNamespace(system=self.system, frame_num=0)
-        with patch.object(functions, "CONFIG", config):
-            functions.apply_clothes_gate_hold(self.system, [True, False, True], 100)
-            self.assertEqual(("helmet_G.png", "vest_G.png"), show(camera))
-            self.assertTrue(functions.apply_clothes_gate_hold(
-                self.system, [True, False, False], 101, retain=True))
-            self.assertEqual(("helmet_R.png", "vest_G.png"), show(camera))
-            self.assertEqual(100, self.system.state.clothes_gate_time)
-            self.assertFalse(functions.clothes_gate_is_fresh(self.system, 105.01))
+    def test_icons_follow_the_gate_during_hold_expiry_and_revocation(self):
+        for mode in ("helmet_only", "helmet_and_vest"):
+            config = {"Clothes_gate_mode": mode, "Clothes_gate_hold_seconds": 5}
+            now = 100
+            show = method("main.py", "CameraSystem", "show_save", {
+                "QPixmap": lambda path: Path(path).name, "main_path": str(ROOT),
+                "clothes_gate_is_fresh": lambda system: functions.clothes_gate_is_fresh(system, now)})
+            camera = SimpleNamespace(system=self.system, frame_num=0)
+            green = ("helmet_G.png", "vest_G.png")
+            red = ("helmet_R.png", "vest_R.png")
+            with self.subTest(mode=mode), patch.object(functions, "CONFIG", config):
+                functions.reset_clothes_gate(self.system)
+                qualified = [mode == "helmet_and_vest", False, True]
+                functions.apply_clothes_gate_hold(self.system, qualified, now)
+                self.assertEqual(green, show(camera))
+                now = 101
+                self.assertTrue(functions.apply_clothes_gate_hold(
+                    self.system, [False] * 3, now, retain=True))
+                self.assertEqual(green, show(camera))
+                self.assertEqual(100, self.system.state.clothes_gate_time)
+                now = 105.01
+                self.assertEqual(red, show(camera))
+                functions.apply_clothes_gate_hold(self.system, qualified, now)
+                self.assertEqual(green, show(camera))
+                self.assertFalse(functions.apply_clothes_gate_hold(
+                    self.system, [False] * 3, now, retain=False))
+                self.assertEqual(red, show(camera))
 
     def test_gate_cannot_be_reused_after_target_changes_or_absence_revokes_it(self):
         with patch.object(functions, "CONFIG", {"Clothes_gate_mode": "helmet_and_vest"}):
@@ -207,13 +219,13 @@ class ClothesModelTest(unittest.TestCase):
         self.assertTrue(np.all(crop[:, 175:195] == 255))
 
     def run_detector_frames(self, frames, *, trace_lines=None, repeat_frame_at=(), mode="helmet_and_vest"):
-        config = {"Clothes_gate_mode": mode, "Clothes_gate_hold_seconds": 5}
+        config = {"Clothes_gate_mode": mode, "Clothes_gate_hold_seconds": 5, "min_face_percent": 25}
         frame = np.zeros((400, 400, 3), dtype=np.uint8)
         system = SimpleNamespace(mp_detectors={}, model_clothes=object(), state=SimpleNamespace(
-            frame=[frame], frame_high_res=None, detection_interval=.01, min_face=[100],
+            frame=[frame], frame_high_res=None, detection_interval=.01,
             max_box=[None], max_points=[None], clothes=[False] * 3,
             clothes_gate_pass=False, clothes_gate_time=0., frame_data=[None],
-            gaze_status=[None], head_pose=[None], hint_text=[""], clothes_display_suppressed=[False],
+            gaze_status=[None], head_pose=[None], hint_text=[""],
             frame_mtcnn=[None], frame_mtcnn_high_res=[None]))
         sequence = iter(frames)
         observations = []
@@ -579,6 +591,58 @@ class ClothesSettingsTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_face_width_percentages_scale_to_original_frame(self):
+        legacy = {"min_face": 300, "max_face": 700, "inCamera": {"min_face": 400}}
+        for width, minimum, maximum in (
+            (1920, 307.2, 691.2),
+            (2560, 409.6, 921.6),
+            (3840, 614.4, 1382.4),
+        ):
+            with self.subTest(width=width):
+                self.assertEqual((minimum, maximum), face_width_limits(legacy, 0, width))
+                self.assertEqual((minimum, maximum), face_width_limits(legacy, 1, width))
+
+    def test_face_width_settings_roundtrip_and_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            legacy_data = {**default_config, "min_face_percent": 17.5, "test_mod": True}
+            path.write_text(json.dumps(legacy_data))
+            rebuilt_path = Path(directory) / "rebuilt.json"
+            rebuilt_path.write_text(json.dumps(legacy_data))
+            update_config_file(rebuilt_path)
+            rebuilt = json.loads(rebuilt_path.read_text())
+            self.assertEqual(17.5, rebuilt["inCamera"]["min_face_percent"])
+            self.assertEqual(17.5, rebuilt["outCamera"]["min_face_percent"])
+            self.assertNotIn("min_face_percent", rebuilt)
+            with patch("ui.config_window.CONFIG_PATH", str(path)), patch.object(web, "CONFIG_PATH", str(path)):
+                client = web.app.test_client()
+                with client.session_transaction() as session:
+                    session["logged_in"] = True
+                legacy = client.get("/api/config").json
+                self.assertEqual(17.5, legacy["inCamera"]["min_face_percent"])
+                self.assertEqual(17.5, legacy["outCamera"]["min_face_percent"])
+                self.assertNotIn("min_face_percent", legacy)
+                self.assertNotIn("test_mod", legacy)
+                self.assertEqual(400, client.post("/api/config", json={"inCamera": {"min_face_percent": None}}).status_code)
+                response = client.post("/api/config", json={"inCamera": {"min_face_percent": 15.625987}})
+                self.assertTrue(response.json["success"])
+                window = ConfigWindow()
+                try:
+                    self.assertEqual("15.6 %", window.min_face_in.text())
+                    self.assertEqual("17.5 %", window.min_face_out.text())
+                    self.assertEqual("36.0 %", window.max_face.text())
+                    window.min_face_out.setValue(16.125987)
+                    window.max_face.setValue(17.123456)
+                    with patch.object(window, "restart_system"):
+                        window.save_config()
+                    self.assertEqual(400, client.post("/api/config", json={"max_face_percent": 16}).status_code)
+                    cfg = client.get("/api/config").json
+                    self.assertEqual(15.625987, cfg["inCamera"]["min_face_percent"])
+                    self.assertEqual(16.125987, cfg["outCamera"]["min_face_percent"])
+                    self.assertEqual(17.123456, cfg["max_face_percent"])
+                finally:
+                    window.close()
+
     def test_desktop_two_choices_and_roundtrip_including_disabled_detection(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
@@ -655,18 +719,17 @@ class ClothesSettingsTest(unittest.TestCase):
         config = {"Clothes_gate_mode": "helmet_only"}
         show = method("main.py", "CameraSystem", "show_save", {
             "QPixmap": QPixmap, "main_path": str(ROOT), "CONFIG": config,
-            "clothes_requires_vest": clothes_requires_vest})
+            "clothes_gate_is_fresh": lambda system: functions.clothes_gate_is_fresh(system, 101)})
         clock = Mock()
         update_screen = method("main.py", "CameraSystem", "updata_screen", {"time": clock})
         cases = (
-            (True, False, False, "R"),
-            (True, True, False, "G"),
-            (True, True, True, "R"),
-            (False, True, False, None),
+            (True, False, "R"),
+            (True, True, "G"),
+            (False, True, None),
         )
-        for is_entry, helmet, suppressed, color in cases:
-            with self.subTest(is_entry=is_entry, helmet=helmet, suppressed=suppressed):
-                system = SimpleNamespace(state=SimpleNamespace(clothes_display_suppressed=[suppressed]))
+        for is_entry, helmet, color in cases:
+            with self.subTest(is_entry=is_entry, helmet=helmet), patch.object(functions, "CONFIG", config):
+                system = SimpleNamespace(state=SimpleNamespace())
                 with patch.object(functions, "CONFIG", config):
                     self.assertEqual(helmet, functions.apply_clothes_gate_hold(
                         system, [False, False, helmet], 100))

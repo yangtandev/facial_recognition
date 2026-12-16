@@ -3,7 +3,7 @@
 	<head>
 		<meta charset="UTF-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-		<title>Face System Config</title>
+		<title>臉辨設定後台</title>
 		<style>
 			body {
 				font-family: 'Segoe UI', sans-serif;
@@ -73,6 +73,12 @@
 			input[type='checkbox'] {
 				transform: scale(1.5);
 				margin-right: 10px;
+			}
+
+			.percent-field {
+				display: flex;
+				align-items: center;
+				gap: 0.5em;
 			}
 
 			.recognition-filters label {
@@ -170,11 +176,11 @@
 				<!-- Basic -->
 				<div id="basic" class="tab-content active">
 					<div class="form-group">
-						<label>入口攝影機 (In RTSP)</label
+						<label>入口攝影機串流</label
 						><input type="text" name="cameraIP.in_camera" />
 					</div>
 					<div class="form-group">
-						<label>出口攝影機 (Out RTSP)</label
+						<label>出口攝影機串流</label
 						><input type="text" name="cameraIP.out_camera" />
 					</div>
 
@@ -199,7 +205,7 @@
 							><input
 								type="checkbox"
 								name="Long_distance_mode"
-							/>啟用遠距服裝辨識 (Clothes Zoom)</label
+							/>啟用遠距服裝辨識</label
 						>
 					</div>
 					<div class="form-group">
@@ -223,8 +229,7 @@
 					</div>
 					<div class="form-group">
 						<label
-							><input type="checkbox" name="qrcode_mode" />啟用 QR
-							Code 掃描</label
+							><input type="checkbox" name="qrcode_mode" />啟用 QR 碼掃描</label
 						>
 					</div>
 					<div class="form-group">
@@ -251,51 +256,49 @@
 				<!-- Server -->
 				<div id="server" class="tab-content">
 					<div class="form-group">
-						<label>IP</label><input type="text" name="Server.ip" />
+						<label>伺服器 IP 位址</label><input type="text" name="Server.ip" />
 					</div>
 					<div class="form-group">
-						<label>Username</label
+						<label>使用者名稱</label
 						><input type="text" name="Server.username" />
 					</div>
 					<div class="form-group">
-						<label>API URL</label
+						<label>API 網址</label
 						><input type="text" name="Server.API_url" />
 					</div>
 					<div class="form-group">
-						<label>Location ID</label
+						<label>地點編號</label
 						><input type="number" name="Server.location_ID" />
 					</div>
 					<div class="form-group">
-						<label>Face Data Dir</label
+						<label>人臉資料目錄</label
 						><input type="text" name="Server.face_data_dir" />
 					</div>
 				</div>
 
 				<!-- Recognition -->
 				<div id="recog" class="tab-content">
+					<p id="faceWidthHelp">百分比以原始畫面寬度為基準。點入欄位可查看與編輯完整數值。</p>
 					<div class="form-group">
-						<label>Min Face (Global)</label
-						><input type="number" name="min_face" />
+						<label for="faceMinIn">最小臉寬占比（入口，%）</label>
+						<div class="percent-field">
+							<input type="number" id="faceMinIn" name="inCamera.min_face_percent" data-face-percent min="0" max="100" step="any" inputmode="decimal" required aria-describedby="faceWidthHelp" />
+							<span aria-hidden="true">%</span>
+						</div>
 					</div>
 					<div class="form-group">
-						<label>Min Face (In)</label
-						><input type="number" name="inCamera.min_face" />
+						<label for="faceMinOut">最小臉寬占比（出口，%）</label>
+						<div class="percent-field">
+							<input type="number" id="faceMinOut" name="outCamera.min_face_percent" data-face-percent min="0" max="100" step="any" inputmode="decimal" required aria-describedby="faceWidthHelp" />
+							<span aria-hidden="true">%</span>
+						</div>
 					</div>
 					<div class="form-group">
-						<label>Min Face (Out)</label
-						><input type="number" name="outCamera.min_face" />
-					</div>
-					<div class="form-group">
-						<label>Max Face</label
-						><input type="number" name="max_face" />
-					</div>
-					<div class="form-group">
-						<label
-							><input
-								type="checkbox"
-								name="test_mod"
-							/>除錯模式</label
-						>
+						<label for="faceMax">最大臉寬占比（共用，%）</label>
+						<div class="percent-field">
+							<input type="number" id="faceMax" name="max_face_percent" data-face-percent min="0" max="100" step="any" inputmode="decimal" required aria-describedby="faceWidthHelp" />
+							<span aria-hidden="true">%</span>
+						</div>
 					</div>
 					<fieldset class="recognition-filters">
 						<legend>辨識過濾</legend>
@@ -337,8 +340,8 @@
 					<table id="schedTable">
 						<thead>
 							<tr>
-								<th>開始 (HH:MM:SS)</th>
-								<th>結束 (HH:MM:SS)</th>
+								<th>開始時間（時:分:秒）</th>
+								<th>結束時間（時:分:秒）</th>
 								<th>操作</th>
 							</tr>
 						</thead>
@@ -349,15 +352,15 @@
 				<!-- Voice -->
 				<div id="voice" class="tab-content">
 					<div class="form-group">
-						<label>語音 (In)</label
+						<label>進入語音</label
 						><input type="text" name="say.in" />
 					</div>
 					<div class="form-group">
-						<label>語音 (Out)</label
+						<label>離開語音</label
 						><input type="text" name="say.out" />
 					</div>
 					<div class="form-group">
-						<label>語音 (Clothes)</label
+						<label>服裝提示語音</label
 						><input type="text" name="say.clothes" />
 					</div>
 					<div class="form-group">
@@ -389,9 +392,9 @@
 								border: 1px solid #555;
 							"
 						>
-							<option value="app">App Log (faceLog)</option>
+							<option value="app">辨識日誌</option>
 							<option value="system">
-								System Log (journalctl)
+								系統日誌
 							</option>
 						</select>
 						<input
@@ -403,7 +406,7 @@
 						/>
 						<label style="display: inline"
 							><input type="checkbox" id="autoRefresh" />自動更新
-							(3s)</label
+							（每 3 秒）</label
 						>
 						<button
 							type="button"
@@ -475,6 +478,25 @@
 				target[last] = val;
 			};
 
+			const facePercentFormatter = new Intl.NumberFormat('en-US', {
+				minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false,
+			});
+
+			function bindFacePercent(input, value) {
+				input.value = String(value);
+				input.dataset.rawValue = input.value;
+				const showRounded = () => {
+					const raw = Number(input.dataset.rawValue);
+					if (input.validity.valid && raw > 0) {
+						input.value = facePercentFormatter.format(raw);
+					}
+				};
+				showRounded();
+				input.addEventListener('focus', () => { input.value = input.dataset.rawValue; });
+				input.addEventListener('input', () => { input.dataset.rawValue = input.value; });
+				input.addEventListener('blur', showRounded);
+			}
+
 			function showTab(id) {
 				document
 					.querySelectorAll('.tab')
@@ -507,7 +529,8 @@
 					if (el.name.startsWith('Schedule.')) return; // Handle manually
 
 					const val = getVal(currentConfig, el.name, '');
-					if (el.type === 'checkbox') el.checked = val;
+					if (el.dataset?.facePercent !== undefined) bindFacePercent(el, val);
+					else if (el.type === 'checkbox') el.checked = val;
 					else el.value = val;
 				});
 				document.getElementById('clothesGateMode').disabled =
@@ -583,6 +606,10 @@
 					// Update inputs
 					document.querySelectorAll('input, select').forEach((el) => {
 						if (!el.name || el.name.startsWith('Schedule.')) return;
+						if (el.dataset?.facePercent !== undefined) {
+							setVal(newConfig, el.name, parseFloat(el.dataset.rawValue));
+							return;
+						}
 						const val =
 							el.type === 'checkbox'
 								? el.checked
@@ -649,7 +676,7 @@
 			async function hardRestart() {
 				if (
 					!confirm(
-						'⚠️ 警告：強制重啟\n\n這將完全重啟 Systemd 服務。網頁將會斷線。\n確定要執行嗎？',
+						'⚠️ 警告：強制重啟\n\n這會重新啟動辨識服務。網頁將會斷線。\n確定要執行嗎？',
 					)
 				)
 					return;
@@ -685,7 +712,7 @@
 					}
 					const data = await res.json();
 					const pre = document.getElementById('logContent');
-					pre.innerText = data.content || 'No content.';
+					pre.innerText = data.content || '目前沒有日誌。';
 					pre.scrollTop = pre.scrollHeight; // Auto scroll to bottom
 
 					// Update time indicator

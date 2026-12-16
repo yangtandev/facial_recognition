@@ -3,6 +3,7 @@ import os
 import json
 import subprocess
 import signal
+from decimal import Decimal, ROUND_HALF_UP
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel,
     QLineEdit, QPushButton, QCheckBox, QFormLayout,
@@ -16,7 +17,7 @@ from ui import styles
 from ui.window_title import LargeTitleBar
 from ota.core import save_config
 from init.ppe import clothes_gate_mode
-from setting.build_config import RECOGNITION_FILTERS, recognition_filters
+from setting.build_config import RECOGNITION_FILTERS, face_width_percentages, recognition_filters
 
 # 設定檔路徑
 CONFIG_PATH = os.path.join(os.path.dirname(
@@ -40,10 +41,49 @@ class FullWidthTabBar(QTabBar):
         return size
 
 
+class FaceWidthInput(QLineEdit):
+    def __init__(self):
+        super().__init__()
+        self._raw = ""
+        self.textEdited.connect(self._remember)
+
+    def _remember(self, text):
+        self._raw = text
+
+    def _show_percentage(self):
+        try:
+            number = self.value()
+        except ValueError:
+            return
+        if 0 < number <= 100:
+            display = Decimal(str(number)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+            self.setText(f"{display} %")
+
+    def setValue(self, value):
+        self._raw = str(value)
+        self.setText(self._raw)
+        if not self.hasFocus():
+            self._show_percentage()
+
+    def value(self):
+        try:
+            return float(self._raw)
+        except ValueError:
+            raise ValueError("請輸入有效的臉寬百分比。") from None
+
+    def focusInEvent(self, event):
+        self.setText(self._raw)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._show_percentage()
+
+
 class ConfigWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("系統參數設定 (System Configuration)")
+        self.setWindowTitle("系統參數設定")
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
         self.setFont(QFont("Microsoft JhengHei", FIELD_FONT_SIZE))
         self._resize_for_site_display()
@@ -168,7 +208,7 @@ class ConfigWindow(QWidget):
         self.tabs.addTab(self.tab_basic, "一般設定")
         self.tabs.addTab(self.tab_server, "伺服器")
         self.tabs.addTab(self.tab_recognition, "辨識參數")
-        self.tabs.addTab(self.tab_schedule, "排程 (Schedule)")
+        self.tabs.addTab(self.tab_schedule, "排程")
         self.tabs.addTab(self.tab_voice, "語音")
         self.tabs.addTab(self.tab_network, "網路/進階")
 
@@ -182,7 +222,7 @@ class ConfigWindow(QWidget):
 
         # 底部按鈕區
         btn_layout = QHBoxLayout()
-        self.btn_save = QPushButton("儲存設定 (Save)")
+        self.btn_save = QPushButton("儲存設定")
         self.btn_save.setFixedHeight(62)
         self.btn_save.setFont(QFont("Microsoft JhengHei", BUTTON_FONT_SIZE, QFont.Bold))
         self.btn_save.setStyleSheet(
@@ -247,19 +287,19 @@ class ConfigWindow(QWidget):
         group_cam, form_cam = self.create_form_group("攝影機 RTSP 串流")
         self.in_camera_edit = QLineEdit()
         self.out_camera_edit = QLineEdit()
-        form_cam.addRow("入口攝影機 (In):", self.in_camera_edit)
-        form_cam.addRow("出口攝影機 (Out):", self.out_camera_edit)
+        form_cam.addRow("入口攝影機:", self.in_camera_edit)
+        form_cam.addRow("出口攝影機:", self.out_camera_edit)
         layout.addWidget(group_cam)
 
         # (解析度現在由 Qt 自動偵測，不再需要手動輸入)
 
         # 介面風格
-        group_ui, form_ui = self.create_form_group("介面風格 (Appearance)")
+        group_ui, form_ui = self.create_form_group("介面風格")
         self.combo_theme = QComboBox()
-        self.combo_theme.addItems(["暗色 (Dark)", "亮色 (Light)"])
+        self.combo_theme.addItems(["暗色", "亮色"])
         # Connect change event to preview theme (optional, maybe safe)
         # self.combo_theme.currentIndexChanged.connect(self.preview_theme)
-        form_ui.addRow("主題 (Theme):", self.combo_theme)
+        form_ui.addRow("主題:", self.combo_theme)
         layout.addWidget(group_ui)
 
         group_hazard, form_hazard = self.create_form_group("危害告知單提醒")
@@ -277,21 +317,21 @@ class ConfigWindow(QWidget):
 
         # 功能開關
         group_feat, form_feat = self.create_form_group("功能開關")
-        self.chk_clothes = QCheckBox("啟用服裝/安全帽偵測 (Clothes Detection)")
+        self.chk_clothes = QCheckBox("啟用服裝/安全帽偵測")
         self.clothes_gate_mode = QComboBox()
         self.clothes_gate_mode.addItem("安全帽＋反光背心", "helmet_and_vest")
         self.clothes_gate_mode.addItem("只需安全帽", "helmet_only")
         self.chk_clothes.toggled.connect(self.clothes_gate_mode.setEnabled)
-        self.chk_clothes_show = QCheckBox("顯示服裝偵測框 (Show Clothes Box)")
-        self.chk_long_distance = QCheckBox("啟用遠距服裝辨識 (Clothes Zoom Mode)")
+        self.chk_clothes_show = QCheckBox("顯示服裝偵測框")
+        self.chk_long_distance = QCheckBox("啟用遠距服裝辨識")
         self.clothes_gate_hold_seconds = QDoubleSpinBox()
         self.clothes_gate_hold_seconds.setRange(0.5, 10.0)
         self.clothes_gate_hold_seconds.setDecimals(1)
         self.clothes_gate_hold_seconds.setSingleStep(0.5)
         self.chk_qrcode = QCheckBox(
-            "啟用 QR Code 掃描 (QR Code Mode)")  # [2026-02-04 Feature]
-        self.chk_full_screen = QCheckBox("全螢幕模式 (Full Screen)")
-        self.chk_auto_open = QCheckBox("開機自動啟動 (Auto Open)")
+            "啟用 QR 碼掃描")  # [2026-02-04 Feature]
+        self.chk_full_screen = QCheckBox("全螢幕模式")
+        self.chk_auto_open = QCheckBox("開機自動啟動")
 
         form_feat.addRow(self.chk_clothes)
         form_feat.addRow("服裝通過條件：", self.clothes_gate_mode)
@@ -322,12 +362,12 @@ class ConfigWindow(QWidget):
         self.srv_loc_id.setRange(0, 999999)
         self.srv_face_dir = QLineEdit()
 
-        form.addRow("伺服器 IP (Host):", self.srv_ip)
-        form.addRow("使用者名稱 (SSH User):", self.srv_user)
+        form.addRow("伺服器 IP 位址:", self.srv_ip)
+        form.addRow("使用者名稱:", self.srv_user)
         # form.addRow("密碼 (Password):", self.srv_pass) # 暫時註解，除非確認 config 有此欄位
-        form.addRow("API URL:", self.srv_api_url)
-        form.addRow("Location ID:", self.srv_loc_id)
-        form.addRow("人臉資料目錄 (Server Path):", self.srv_face_dir)
+        form.addRow("API 網址:", self.srv_api_url)
+        form.addRow("地點編號:", self.srv_loc_id)
+        form.addRow("人臉資料目錄:", self.srv_face_dir)
 
         layout.addWidget(group)
         layout.addStretch(1)
@@ -344,30 +384,12 @@ class ConfigWindow(QWidget):
 
         group_face, form_face = self.create_form_group("人臉辨識參數")
 
-        # 最小人臉 (In/Out 分開)
-        self.min_face_in = QSpinBox()
-        self.min_face_in.setRange(50, 1000)
-        self.min_face_in.setSuffix(" px")
-
-        self.min_face_out = QSpinBox()
-        self.min_face_out.setRange(50, 1000)
-        self.min_face_out.setSuffix(" px")
-
-        self.min_face_global = QSpinBox()  # 全域 fallback
-        self.min_face_global.setRange(50, 1000)
-        self.min_face_global.setSuffix(" px")
-
-        self.max_face = QSpinBox()
-        self.max_face.setRange(200, 2000)
-        self.max_face.setSuffix(" px")
-
-        self.chk_debug = QCheckBox("除錯模式 (Debug Mode)")
-
-        form_face.addRow("最小人臉 (全域預設):", self.min_face_global)
-        form_face.addRow("最小人臉 (入口 In):", self.min_face_in)
-        form_face.addRow("最小人臉 (出口 Out):", self.min_face_out)
-        form_face.addRow("最大人臉 (過近提示):", self.max_face)
-        form_face.addRow("", self.chk_debug)
+        self.min_face_in = FaceWidthInput()
+        self.min_face_out = FaceWidthInput()
+        self.max_face = FaceWidthInput()
+        form_face.addRow("最小臉寬占比（入口，%）", self.min_face_in)
+        form_face.addRow("最小臉寬占比（出口，%）", self.min_face_out)
+        form_face.addRow("最大臉寬占比（共用，%）", self.max_face)
 
         layout.addWidget(group_face)
 
@@ -395,12 +417,12 @@ class ConfigWindow(QWidget):
 
         # 說明
         info = QLabel(
-            "說明：啟用後，所有啟用攝影機依模式同向作為入口或出口。\n依時間排程時，列表內時段為入口 (In)，列表外為出口 (Out)。")
+            "說明：啟用後，所有啟用攝影機依模式同向作為入口或出口。\n依時間排程時，列表內時段為入口，列表外為出口。")
         info.setStyleSheet("color: gray;")
         layout.addWidget(info)
 
         # 開關
-        self.chk_schedule_enable = QCheckBox("啟用排程控制 (Enable Schedule)")
+        self.chk_schedule_enable = QCheckBox("啟用排程控制")
         layout.addWidget(self.chk_schedule_enable)
 
         mode_box = QHBoxLayout()
@@ -423,7 +445,7 @@ class ConfigWindow(QWidget):
         self.table_schedule = QTableWidget()
         self.table_schedule.setColumnCount(2)
         self.table_schedule.setHorizontalHeaderLabels(
-            ["開始時間 (HH:MM:SS)", "結束時間 (HH:MM:SS)"])
+            ["開始時間（時:分:秒）", "結束時間（時:分:秒）"])
         self.table_schedule.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table_schedule.verticalHeader().setDefaultSectionSize(48)
         layout.addWidget(self.table_schedule)
@@ -461,7 +483,7 @@ class ConfigWindow(QWidget):
         layout = QVBoxLayout()
         self.tab_voice.setLayout(layout)
 
-        group, form = self.create_form_group("語音播報內容 (TTS Text)")
+        group, form = self.create_form_group("語音播報內容")
 
         self.voice_in = QLineEdit()
         self.voice_out = QLineEdit()
@@ -469,8 +491,8 @@ class ConfigWindow(QWidget):
         self.voice_prefix_cam0 = QLineEdit()
         self.voice_prefix_cam1 = QLineEdit()
 
-        form.addRow("進入 (In):", self.voice_in)
-        form.addRow("離開 (Out):", self.voice_out)
+        form.addRow("進入:", self.voice_in)
+        form.addRow("離開:", self.voice_out)
         form.addRow("服裝提示:", self.voice_clothes)
         form.addRow("排程提示前綴 - 攝影機1:", self.voice_prefix_cam0)
         form.addRow("排程提示前綴 - 攝影機2:", self.voice_prefix_cam1)
@@ -483,7 +505,7 @@ class ConfigWindow(QWidget):
         self.tab_network.setLayout(layout)
 
         # 本機 IP
-        group_ip, form_ip = self.create_form_group("本機網路設定 (Local IP)")
+        group_ip, form_ip = self.create_form_group("本機網路設定")
         self.local_ip = QLineEdit()
         self.local_mask = QLineEdit()
         self.local_gateway = QLineEdit()
@@ -560,19 +582,13 @@ class ConfigWindow(QWidget):
             self.srv_face_dir.setText(srv.get("face_data_dir", ""))
 
             # Tab 3: Recognition
-            self.min_face_global.setValue(int(cfg.get("min_face", 100)))
-            self.max_face.setValue(int(cfg.get("max_face", 700)))
-            self.chk_debug.setChecked(cfg.get("test_mod", False))
+            in_min, out_min, maximum = face_width_percentages(cfg)
+            self.min_face_in.setValue(in_min)
+            self.min_face_out.setValue(out_min)
+            self.max_face.setValue(maximum)
             for key, enabled in recognition_filters(cfg).items():
                 self.filter_checks[key].setChecked(enabled)
 
-            # min_face for in/out (Fallback to global if not set)
-            inc = cfg.get("inCamera", {})
-            outc = cfg.get("outCamera", {})
-            self.min_face_in.setValue(
-                int(inc.get("min_face", self.min_face_global.value())))
-            self.min_face_out.setValue(
-                int(outc.get("min_face", self.min_face_global.value())))
 
             # Tab 4: Schedule (Multi-period)
             sched = cfg.get("Schedule", {})
@@ -662,9 +678,7 @@ class ConfigWindow(QWidget):
             cfg["Server"]["face_data_dir"] = self.srv_face_dir.text()
 
             # Recognition
-            cfg["min_face"] = self.min_face_global.value()
-            cfg["max_face"] = self.max_face.value()
-            cfg["test_mod"] = self.chk_debug.isChecked()
+            cfg["max_face_percent"] = self.max_face.value()
             cfg["recognition_filters"] = {
                 key: checkbox.isChecked() for key, checkbox in self.filter_checks.items()
             }
@@ -673,8 +687,9 @@ class ConfigWindow(QWidget):
                 cfg["inCamera"] = {}
             if "outCamera" not in cfg:
                 cfg["outCamera"] = {}
-            cfg["inCamera"]["min_face"] = self.min_face_in.value()
-            cfg["outCamera"]["min_face"] = self.min_face_out.value()
+            cfg["inCamera"]["min_face_percent"] = self.min_face_in.value()
+            cfg["outCamera"]["min_face_percent"] = self.min_face_out.value()
+            face_width_percentages(cfg)
 
             # Schedule
             if "Schedule" not in cfg:

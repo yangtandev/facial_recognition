@@ -33,7 +33,7 @@ from init.function import (
     check_in_out,
 )
 from init.mediapipe_handler import MediaPipeHandler
-from setting.build_config import recognition_filters
+from setting.build_config import face_width_limits, recognition_filters
 from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, camera_checks_clothes,
                       clothes_gate_mode, clothes_target_continues, detect_person_ppe,
                       face_matches_clothes_target, recognition_roi_bounds)
@@ -65,7 +65,7 @@ CLOTHES_INTERNAL_VEST_CLASS = 0
 CLOTHES_INTERNAL_HELMET_CLASS = 2
 POTENTIAL_MISS_RATIO = 0.8
 Z_SCORE_THRESHOLD = 1.5
-QUALITY_RULE_VERSION = "2026-12-15.1"
+QUALITY_RULE_VERSION = "2026-12-16.1"
 
 test_img = cv2.imread(os.path.join(
     os.path.dirname(__file__), "../other/test_img.jpg"))
@@ -207,7 +207,7 @@ class Detector:
                     roi_x1, roi_x2 = recognition_roi_bounds(new_frame.shape[1], clothes_active=clothes_active)
                     face_width = 0
                     distance_face_box = None
-                    min_face_val = self.system.state.min_face[self.frame_num]
+                    min_face_val, _ = face_width_limits(CONFIG, self.frame_num, new_frame.shape[1])
                     filters = recognition_filters(CONFIG)
 
                     if filters["center"] and clothes_active and boxes is not None:
@@ -246,7 +246,6 @@ class Detector:
                             ppe_box = previous_ppe_box = previous_ppe_frame = None
                             clothes_hits = [0, 0, 0]
                             ppe_too_far = False
-                        self.system.state.clothes_display_suppressed[self.frame_num] = False
                         if clothes_active and source_frame is not previous_ppe_frame:
                             ppe_checked = True
                             previous_ppe_frame = source_frame
@@ -341,7 +340,7 @@ class Detector:
                             LOGGER.info(
                                 f"[服裝Gate阻擋] frame={self.frame_num} clothes={self.system.state.clothes} "
                                 f"gate_pass={getattr(self.system.state, 'clothes_gate_pass', False)} gate_age={gate_age} "
-                                f"face_width={face_width} min_face={self.system.state.min_face[self.frame_num]}"
+                                f"face_width={face_width} min_face={min_face_val:.2f}"
                             )
                             self.last_clothes_gate_block_log_time = now
                         self.system.state.hint_text[self.frame_num] = (
@@ -1767,14 +1766,6 @@ class Comparison:
         notices = getattr(self.system.state, "hazard_notices", None)
         if notices:
             notices[self.frame_num].set_person(person_id)
-        # [2026-03-10 Fix] Do NOT reset clothes[] here — it causes a race condition
-        # where Detector sets clothes=True but this timer-based reset clobbers it
-        # before Comparison/main_camera can read it, resulting in perpetual "請正確著裝".
-        # clothes[] is solely managed by Detector. Only control UI display via suppression flag.
-        if person_id == 'None':
-            self.system.state.clothes_display_suppressed[self.frame_num] = True
-        else:
-            self.system.state.clothes_display_suppressed[self.frame_num] = False
 
     def _clear_recognition_state(self):
         self._clear_gray_zone_state()
@@ -1873,7 +1864,7 @@ class Comparison:
 
             # 檢查臉部大小是否足夠
             face_width = _box[2] - _box[0]
-            min_face_threshold = self.system.state.min_face[self.frame_num]
+            min_face_threshold, max_face_threshold = face_width_limits(CONFIG, self.frame_num, frame_w)
             filters = recognition_filters(CONFIG)
             low_light_metrics = analyze_low_light(_frame, _box)
             low_light_enhanced = filters["low_light_enhancement"] and bool(
@@ -1968,7 +1959,7 @@ class Comparison:
 
                 continue
 
-            if filters["max_face"] and face_width >= CONFIG["max_face"]:
+            if filters["max_face"] and face_width >= max_face_threshold:
                 if not is_staff_displaying:
                     self.system.state.hint_text[self.frame_num] = "請稍微後退"
                     self._say_hint(

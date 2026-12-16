@@ -9,16 +9,19 @@ const html = readFileSync(join(__dirname, 'templates/index.html'), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 async function form(config, saveSucceeds = true) {
-    const controls = [
-        { name: 'Clothes_detection', type: 'checkbox', checked: false },
-        { name: 'Clothes_gate_mode', type: 'select-one', value: 'helmet_and_vest' },
-    ];
     const events = new Map();
     const element = (id) => ({
         style: {},
         value: '',
         addEventListener: (event, handler) => events.set(`${id}:${event}`, handler),
     });
+    const controls = [
+        { name: 'Clothes_detection', type: 'checkbox', checked: false },
+        { name: 'Clothes_gate_mode', type: 'select-one', value: 'helmet_and_vest' },
+        ...['inCamera.min_face_percent', 'outCamera.min_face_percent', 'max_face_percent'].map(name => ({
+            ...element(name), name, type: 'number', dataset: { facePercent: '' }, validity: { valid: true },
+        })),
+    ];
     controls[0].addEventListener = element('detection').addEventListener;
     const ids = { clothesGateMode: controls[1] };
     const schedule = { ...element('schedule'), name: 'Schedule.mode', value: 'schedule' };
@@ -88,4 +91,25 @@ test('failed save does not report success or restart', async () => {
     await page.submit();
     assert.equal(page.restarts, 0);
     assert.deepEqual(page.alerts, ['save failed']);
+});
+
+test('face widths display one decimal and save the full numeric precision', async () => {
+    const page = await form({
+        inCamera: { min_face_percent: 15.625 }, outCamera: { min_face_percent: 16 }, max_face_percent: 36,
+    });
+    const [incoming, outgoing, maximum] = page.controls.slice(2);
+    assert.equal(incoming.value, '15.6');
+    assert.equal(outgoing.value, '16.0');
+    page.events.get(`${incoming.name}:focus`)();
+    assert.equal(incoming.value, '15.625');
+    incoming.value = '16.125987';
+    page.events.get(`${incoming.name}:input`)();
+    page.events.get(`${incoming.name}:blur`)();
+    assert.equal(incoming.value, '16.1');
+    assert.equal(maximum.value, '36.0');
+    await page.submit();
+    assert.equal(page.posts[0].inCamera.min_face_percent, 16.125987);
+    assert.equal(page.posts[0].outCamera.min_face_percent, 16);
+    assert.equal(page.posts[0].max_face_percent, 36);
+    assert.equal(page.posts[0].min_face_percent, undefined);
 });

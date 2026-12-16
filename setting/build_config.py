@@ -1,6 +1,9 @@
 import json
 import os
 
+DEFAULT_MIN_FACE_PERCENT = 16
+DEFAULT_MAX_FACE_PERCENT = 36
+
 # (顯示名稱, 舊版預設, 說明)
 RECOGNITION_FILTERS = {
     "center": ("人臉置中", True, "臉部中心超出辨識區時拒絕辨識。"),
@@ -18,8 +21,8 @@ RECOGNITION_FILTERS = {
     "night_prefilter": ("夜間相似度預篩（18:00–06:00）", True, "台灣時間夜間，最高相似度過低時提前停止比對。"),
     "motion_blur": ("移動模糊拒絕", True, "臉部清晰度與頭部角度符合移動模糊條件時拒絕辨識。"),
     "z_score": ("候選人 Z 分數門檻", True, "候選人分數須明顯高於整體候選分數。"),
-    "gap": ("候選人分數差（Gap）", True, "前兩名分數差距不足時拒絕辨識。"),
-    "adaptive_gap": ("依畫質提高分數差門檻", True, "畫質或姿態有疑慮時要求更大分差，須搭配 Gap 開啟。"),
+    "gap": ("候選人分數差", True, "前兩名分數差距不足時拒絕辨識。"),
+    "adaptive_gap": ("依畫質提高分數差門檻", True, "畫質或姿態有疑慮時要求更大分差，須開啟候選人分數差。"),
     "enrollment_baseline": ("陌生人拒絕（個人基準分數）", True, "最佳候選人低於自己的建檔基準時，判為訪客。"),
     "gray_zone": ("灰區等待確認", True, "分數落在灰區時，等待後續畫面確認身分。"),
 }
@@ -33,6 +36,35 @@ def recognition_filters(config):
         key: configured[key] if isinstance(configured.get(key), bool) else default
         for key, (_, default, _) in RECOGNITION_FILTERS.items()
     }
+
+
+def face_width_percentages(config):
+    """Return effective entrance and exit minimums and the shared maximum."""
+    legacy_minimum = config.get("min_face_percent", DEFAULT_MIN_FACE_PERCENT)
+    maximum = config.get("max_face_percent", DEFAULT_MAX_FACE_PERCENT)
+    incoming = config.get("inCamera", {})
+    outgoing = config.get("outCamera", {})
+    if not isinstance(incoming, dict) or not isinstance(outgoing, dict):
+        raise ValueError("入口與出口設定須為 JSON 物件。")
+    in_min = incoming.get("min_face_percent")
+    out_min = outgoing.get("min_face_percent")
+    if in_min is None:
+        in_min = legacy_minimum
+    if out_min is None:
+        out_min = legacy_minimum
+
+    if any(type(n) not in (int, float) or not 0 < n <= 100 for n in (in_min, out_min, maximum)):
+        raise ValueError("臉寬百分比須大於 0 且不超過 100。")
+    if max(in_min, out_min) >= maximum:
+        raise ValueError("所有最小臉寬都須小於共用的最大臉寬。")
+    return in_min, out_min, maximum
+
+
+def face_width_limits(config, frame_num, frame_width):
+    """Convert the configured percentages to thresholds in original-frame pixels."""
+    in_min, out_min, maximum = face_width_percentages(config)
+    minimum = (in_min, out_min)[frame_num]
+    return frame_width * minimum / 100, frame_width * maximum / 100
 
 
 # 預設的設定資料
@@ -68,11 +100,11 @@ default_config = {
     },
     "inCamera": {
         "close": False,
-        "min_face": 300
+        "min_face_percent": None
     },
     "outCamera": {
         "close": False,
-        "min_face": 300
+        "min_face_percent": None
     },
     "door": "0",
     "Schedule": {
@@ -92,10 +124,8 @@ default_config = {
     "Clothes_model_helmet_class": 0,
     "Clothes_model_vest_class": 4,
     "Clothes_gate_hold_seconds": 2.0,
-    "min_face": 450,
-    "max_face": 700,
+    "max_face_percent": DEFAULT_MAX_FACE_PERCENT,
     "recognition_filters": recognition_filters({}),
-    "test_mod": False,
     "auto_open": True,
     "full_screen": False,
     "excel_api_enabled": False,
@@ -132,6 +162,10 @@ def update_config_file(config_path='config.json'):
         current_config = json.load(f)
 
     updated_config = merge_config(default_config, current_config)
+    if "min_face_percent" in current_config:
+        in_min, out_min, _ = face_width_percentages(current_config)
+        updated_config["inCamera"]["min_face_percent"] = in_min
+        updated_config["outCamera"]["min_face_percent"] = out_min
 
     # 檢查是否有多餘的 key 並移除
     def prune_extra_keys(default, current):

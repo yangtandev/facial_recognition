@@ -15,7 +15,7 @@ from init.hazard_notice import HazardNoticeState
 from init.ppe import (camera_checks_clothes, clothes_person_class, recognition_roi_bounds,
                       required_clothes_classes)
 from init.model import Detector, Comparison
-from setting.build_config import recognition_filters
+from setting.build_config import face_width_limits, face_width_percentages, recognition_filters
 import init.model  # [2026-02-06 Fix] Import module for config syncing
 from init.camera import VideoCapture
 import datetime
@@ -229,8 +229,8 @@ class CameraSystem:
                     int(55*scale) > 10 else y2 + 10
 
                 # Show distance hints from the potential-miss threshold.
-                current_width = (x2 - x1) / scale
-                target_min = self.system.state.min_face[self.frame_num]
+                current_width = ox2 - ox1
+                target_min, _ = face_width_limits(CONFIG, self.frame_num, w)
                 vis_ratio = POTENTIAL_MISS_RATIO
 
                 # [2026-04-30 Fix] 預先定義 passed_gate 避免 UnboundLocalError
@@ -487,29 +487,19 @@ class CameraSystem:
         return QPixmap(path)
 
     def show_save(self):
-        h, v = "helmet_R.png", "vest_R.png"
-        if not self.system.state.clothes_display_suppressed[self.frame_num]:
-            clothes = self.system.state.clothes
-            helmet = clothes[2]
-            vest = clothes[0] if clothes_requires_vest(CONFIG) else helmet
-            if vest:
-                v = "vest_G.png"
-            if helmet:
-                h = "helmet_G.png"
-        return QPixmap(f'{main_path}/other/{h}'), QPixmap(f'{main_path}/other/{v}')
+        status = "G" if clothes_gate_is_fresh(self.system) else "R"
+        return (QPixmap(f'{main_path}/other/helmet_{status}.png'),
+                QPixmap(f'{main_path}/other/vest_{status}.png'))
 
     def show_hint(self):
         # Show side-panel hints from the potential-miss threshold.
         box = self.system.state.max_box[self.frame_num]
-
-        if box is not None:
-            w = box[2] - box[0]
-            target_min = self.system.state.min_face[self.frame_num]
-            vis_ratio = POTENTIAL_MISS_RATIO
-
-            if w < (target_min * vis_ratio):
-                return 'background-color: transparent;', ""
-        else:
+        frame = self.system.state.frame[self.frame_num]
+        if box is None or frame is None:
+            return 'background-color: transparent;', ""
+        face_width = box[2] - box[0]
+        target_min, _ = face_width_limits(CONFIG, self.frame_num, frame.shape[1])
+        if face_width < target_min * POTENTIAL_MISS_RATIO:
             return 'background-color: transparent;', ""
 
         # [2026-02-10 Fix] Priority Check for ANY Hint
@@ -530,15 +520,7 @@ class CameraSystem:
         if current_class == "__VISITOR__":
             return 'color: rgb(0, 0, 255); background-color: rgb(255, 255, 255); font: 24pt "微軟正黑體";', "訪客"
         elif current_class != "None":
-            # 檢查是否被攔截
-            # 只有當人臉大小 >= min_face (target_min) 時才有可能被服裝機制攔截
-            target_min = self.system.state.min_face[self.frame_num]
-            current_w = 0
-            box = self.system.state.max_box[self.frame_num]
-            if box is not None:
-                current_w = box[2] - box[0]
-
-            if need_check_clothes and not is_clothes_pass and current_w >= target_min:
+            if need_check_clothes and not is_clothes_pass and face_width >= target_min:
                 # 攔截時，隱藏文字 (回傳空白)
                 # User Request: 不顯示 "辨識中"，也不顯示 "請正確著裝" (Side Panel 保持乾淨)
                 return 'background-color: transparent;', ""
@@ -547,17 +529,8 @@ class CameraSystem:
                 "id_name", {}).get(current_class, "辨識中")
             return 'color: rgb(0, 170, 0); background-color: rgb(255, 255, 255); font: 24pt "微軟正黑體";', name
 
-        # [2026-02-10 UX] Hide status text if face is too small/distant
-        # Default state (No recognition yet)
-        box = self.system.state.max_box[self.frame_num]
-        if box is not None:
-            # box is [x1, y1, x2, y2] in original resolution (from Detector)
-            w = box[2] - box[0]
-            target_min = self.system.state.min_face[self.frame_num]
-
-            # [Refinement] Revert buffer to 1.0 as per user request
-            if w >= target_min:
-                return 'color: rgb(0, 85, 255); background-color: rgb(255, 255, 255); font: 24pt "微軟正黑體";', "辨識中"
+        if face_width >= target_min:
+            return 'color: rgb(0, 85, 255); background-color: rgb(255, 255, 255); font: 24pt "微軟正黑體";', "辨識中"
 
         # Too small or no box -> Show empty
         return 'background-color: transparent;', ""
@@ -647,6 +620,7 @@ class CameraSystem:
 
 with open(os.path.join(os.path.dirname(__file__), "config.json"), "r", encoding="utf-8") as f:
     CONFIG = json.load(f)
+face_width_percentages(CONFIG)
 if not check_empty_string_in_dict(CONFIG):
     os._exit(0)
 
@@ -688,7 +662,6 @@ class GlobalState:
     profile_dict: Dict[str, str] = None
     display_history: List[list] = None
     leave: int = 0
-    min_face: List[int] = None
     max_points: List[Any] = None
     last_speak_time: Dict[str, float] = None
     ann_index: Any = None
@@ -723,14 +696,9 @@ class FaceRecognitionSystem:
         self.state.success_snapshot = [None, None]
         self.state.last_direction = ["In", "Out"]  # Default directions
         reset_clothes_gate(self)
-        self.state.clothes_display_suppressed = [
-            False, False]  # [2026-03-10] Per-camera suppression
         self.state.check_time, self.state.features_dict, self.state.profile_dict = {}, {}, {}
         self.state.part_features = {}  # Initialize empty
         self.state.display_history = [[], []]
-        gm = CONFIG.get("min_face", 100)
-        self.state.min_face = [CONFIG.get("inCamera", {}).get(
-            "min_face", gm), CONFIG.get("outCamera", {}).get("min_face", gm)]
         self.state.max_points = [None, None]
         self.state.last_speak_time = {}
         self.state.ann_index = AnnIndex()
@@ -1418,8 +1386,10 @@ class FaceRecognitionSystem:
         self.state.ann_index.build(self.state.features_dict)
 
     def setup_cameras(self):
+        in_min, out_min, maximum = face_width_percentages(CONFIG)
         LOGGER.info(
-            f"[辨識過濾設定] min_face={self.state.min_face}, max_face={CONFIG.get('max_face')}, "
+            f"[辨識過濾設定] min_face_percent={[in_min, out_min]}, "
+            f"max_face_percent={maximum}, "
             f"filters={json.dumps(recognition_filters(CONFIG), sort_keys=True)}"
         )
         ips = [CONFIG["cameraIP"]["in_camera"],
@@ -1482,6 +1452,7 @@ class FaceRecognitionSystem:
         try:
             with open(os.path.join(os.path.dirname(__file__), "config.json"), "r", encoding="utf-8") as f:
                 new_config = json.load(f)
+            face_width_percentages(new_config)
 
             # [2026-01-30 Fix] Check if asset rebuild is needed
             # Rebuild if 'say' (voice content) or 'Server' (staff list source) changed
@@ -1551,11 +1522,6 @@ class FaceRecognitionSystem:
                 self.load_clothes_model()
             else:
                 self.health.set(models=True)
-
-            # [2026-05-30 Fix] Update dynamic runtime variables from new CONFIG
-            gm = CONFIG.get("min_face", 100)
-            self.state.min_face = [CONFIG.get("inCamera", {}).get(
-                "min_face", gm), CONFIG.get("outCamera", {}).get("min_face", gm)]
 
             LOGGER.info(
                 "Synced configuration to function and init.model modules.")
