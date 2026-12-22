@@ -3,6 +3,7 @@ import os
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -350,6 +351,50 @@ class HazardQueueTest(unittest.TestCase):
                 self.assertGreater(self.notice.remaining(), 0)
                 self.assertIs(self.system.state.check_time["EMP001"][0], False)
 
+    def test_two_camera_requests_can_start_and_share_one_queue_worker(self):
+        notices = [HazardNoticeState(ENABLED), HazardNoticeState(ENABLED)]
+        self.system.state.hazard_notices = notices
+        ready = threading.Barrier(2)
+        delivered = threading.Event()
+        native_thread = threading.Thread
+        calls = []
+
+        def enqueue(camera):
+            staff_id = f"EMP{camera}"
+            context = dict(notices[camera].begin(staff_id, "in"), camera_num=camera)
+            ready.wait(timeout=2)
+            return functions.async_api_call(self.func, (staff_id,), system=self.system,
+                                            action="in", staff_id=staff_id, hazard_context=context)
+
+        def respond(_, staff_id, action):
+            calls.append((staff_id, action))
+            return 201, "unsigned" if staff_id == "EMP1" else "signed"
+
+        def apply_success(*args, **kwargs):
+            if len(calls) == 2:
+                delivered.set()
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=2) as pool, patch.object(
+                functions, "CONFIG", ENABLED), patch.object(
+                functions, "API_QUEUE_PATH", os.path.join(directory, "pending.json")), patch.object(
+                functions, "_resolve_api_func", return_value=self.func), patch.object(
+                functions, "post_checked_recognition", side_effect=respond), patch.object(
+                functions, "_apply_api_success", side_effect=apply_success), patch.object(
+                functions.threading, "Thread", side_effect=native_thread) as threads:
+            try:
+                requests = [pool.submit(enqueue, camera) for camera in (0, 1)]
+                self.assertTrue(all(request.result(timeout=3) for request in requests))
+                self.assertTrue(delivered.wait(3))
+            finally:
+                self.system._shutdown_flag = True
+                worker = getattr(self.system, "_api_retry_thread", None)
+                if worker is not None:
+                    worker.join(2)
+            self.assertEqual(1, sum(call.kwargs.get("name") == "api-retry-queue" for call in threads.call_args_list))
+            self.assertCountEqual([("EMP0", "in"), ("EMP1", "in")], calls)
+            self.assertEqual([], functions._load_api_queue_locked())
+            self.assertEqual([False, True], [notice.remaining() > 0 for notice in notices])
+
     def test_face_in_out_path_adds_context_and_keeps_speech_and_door(self):
         self.system.state.last_direction = ["In", "Out"]
         self.system.speaker = Mock()
@@ -365,6 +410,74 @@ class HazardQueueTest(unittest.TestCase):
             self.assertEqual(camera, call["hazard_context"]["camera_num"])
             self.assertEqual(action, call["hazard_context"]["action"])
         self.assertEqual(2, self.system.speaker.say.call_count)
+
+    def test_dual_entry_door_and_hazard_requests_follow_each_cameras_ppe(self):
+        config = dict(ENABLED, Schedule={"enabled": True, "mode": "always_in"},
+                      cameraIP={"in_camera": "camera-a", "out_camera": "camera-b"},
+                      Clothes_detection=True, say={"in": "請進入"}, door="1")
+        for eligible in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(eligible=eligible), patch.object(functions, "CONFIG", config), patch.object(
+                    functions, "async_api_call", return_value=True) as enqueue, patch.object(
+                    functions.threading, "Timer") as timer:
+                gates = [functions.ClothesGateState(), functions.ClothesGateState()]
+                notices = [HazardNoticeState(config), HazardNoticeState(config)]
+                self.system.state.clothes_gates = gates
+                self.system.state.hazard_notices = notices
+                self.system.state.last_direction = ["In", "Out"]
+                self.system.speaker = Mock()
+                for gate, passed in zip(gates, eligible):
+                    gate.observe([passed, False, passed])
+
+                for camera, passed in enumerate(eligible):
+                    other_token = gates[1 - camera].current_token()
+                    self.assertIsNone(functions.check_in_out(
+                        self.system, "測試人員", f"EMP{camera}", camera, False, .99,
+                        clothes_gate_token=other_token))
+                    if passed:
+                        functions.check_in_out(self.system, "測試人員", f"EMP{camera}", camera, False, .99,
+                                               clothes_gate_token=gates[camera].current_token())
+
+                self.assertEqual(sum(eligible), timer.call_count)
+                self.assertEqual(sum(eligible), timer.return_value.start.call_count)
+                self.assertTrue(all(call.args == (0, functions.open_door) for call in timer.call_args_list))
+                self.assertEqual([i for i, passed in enumerate(eligible) if passed],
+                                 [call.kwargs["hazard_context"]["camera_num"] for call in enqueue.call_args_list])
+                self.assertTrue(all(call.kwargs["action"] == "in" for call in enqueue.call_args_list))
+
+                # Replay the queued API results in reverse camera order.
+                def checked_recognition(_, staff_id, action):
+                    self.assertEqual("in", action)
+                    return (201, "signed") if staff_id == "EMP0" else (202, "unsigned")
+
+                with patch.object(functions, "post_checked_recognition", side_effect=checked_recognition) as post:
+                    for call in reversed(enqueue.call_args_list):
+                        event = call.kwargs
+                        item = dict(event, func_name="face_recognition_in")
+                        functions._execute_queued_api(item, event["func"], self.system)
+                    self.assertEqual(sum(eligible), post.call_count)
+                self.assertEqual([False, eligible[1]], [notice.remaining() > 0 for notice in notices])
+
+    def test_dual_hazard_countdowns_and_person_changes_stay_in_the_originating_window(self):
+        notices = [HazardNoticeState(ENABLED), HazardNoticeState(ENABLED)]
+        self.system.state.hazard_notices = notices
+        items = []
+        for camera, notice in enumerate(notices):
+            context = dict(notice.begin("EMP001", "in"), camera_num=camera)
+            items.append({"func_name": "face_recognition_in", "args": ["EMP001"], "hazard_context": context})
+        self.assertNotEqual(items[0]["hazard_context"]["token"], items[1]["hazard_context"]["token"])
+        with patch.object(functions, "CONFIG", ENABLED), patch.object(
+                functions, "post_checked_recognition", return_value=(201, "unsigned")), patch(
+                "init.hazard_notice.time.monotonic") as monotonic:
+            monotonic.return_value = 100
+            functions._execute_queued_api(items[1], self.func, self.system)
+            monotonic.return_value = 102
+            functions._execute_queued_api(items[0], self.func, self.system)
+            self.assertEqual([5, 3], [notice.remaining() for notice in notices])
+            notices[0].set_person("EMP002")
+            functions._execute_queued_api(items[0], self.func, self.system)
+            self.assertEqual([0, 3], [notice.remaining() for notice in notices])
+            monotonic.return_value = 105
+            self.assertEqual([0, 0], [notice.remaining() for notice in notices])
 
 
 class HazardGuiTest(unittest.TestCase):

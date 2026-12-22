@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageEnhance
 
 from init.log import LOGGER
 from init.hazard_notice import post_checked_recognition
-from init.ppe import clothes_gate_mode, clothes_requires_vest
+from init.ppe import camera_requires_clothes, clothes_gate_mode
 
 with open(os.path.join(os.path.dirname(__file__), "../config.json"), "r", encoding="utf-8") as json_file:
     CONFIG = json.load(json_file)
@@ -24,6 +24,7 @@ API = config.API(str(CONFIG["Server"]["API_url"]), int(CONFIG["Server"]["locatio
 API_QUEUE_TTL_SECONDS = 24 * 60 * 60
 API_QUEUE_PATH = os.path.abspath(os.path.join(
     os.path.dirname(__file__), "../data/pending_api_calls.json"))
+_API_RETRY_START_LOCK = threading.Lock()
 CLOTHES_GATE_HOLD_SECONDS = 2.0
 
 
@@ -34,51 +35,86 @@ def clothes_gate_hold_seconds():
         return CLOTHES_GATE_HOLD_SECONDS
 
 
-def clothes_gate_is_fresh(system, now=None, *, token=None):
-    now = time.time() if now is None else now
-    mode = clothes_gate_mode(CONFIG)
-    if getattr(system.state, "clothes_gate_mode", "helmet_and_vest") != mode:
-        reset_clothes_gate(system)
-        return False
-    gate_time = getattr(system.state, "clothes_gate_time", 0.0)
-    return bool(
-        getattr(system.state, "clothes_gate_pass", False) and
-        (token is None or token is getattr(system.state, "clothes_gate_token", None)) and
-        0 <= now - gate_time <= clothes_gate_hold_seconds()
-    )
+class ClothesGateState:
+    """Hold one camera's PPE observations and matching pass token."""
 
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.stream = object()
+        self._reset(clothes_gate_mode(CONFIG))
 
-def reset_clothes_gate(system):
-    system.state.clothes_gate_pass = False
-    system.state.clothes_gate_time = 0.0
-    system.state.clothes_gate_token = None
-    system.state.clothes_gate_mode = clothes_gate_mode(CONFIG)
-    system.state.clothes = [False, False, False]
+    def _reset(self, mode):
+        self._mode = mode
+        self._token = None
+        self.passed_at = 0.0
+        self._helmet_passed_at = None
+        self._vest_passed_at = None
+        self.confirmed = (False, False, False)
 
+    def reset(self):
+        with self._lock:
+            self._reset(clothes_gate_mode(CONFIG))
 
-def apply_clothes_gate_hold(system, clothes_state, now=None, *, retain=False):
-    now = time.time() if now is None else now
-    clothes_state = list(clothes_state)
-    requires_vest = clothes_requires_vest(CONFIG)
-    passed_now = bool(clothes_state[2] and (not requires_vest or clothes_state[0]))
-    fresh = clothes_gate_is_fresh(system, now)
-    system.state.clothes = clothes_state
+    def stream_lost(self):
+        with self._lock:
+            self.stream = object()
+            self._reset(clothes_gate_mode(CONFIG))
 
-    if passed_now:
-        system.state.clothes_gate_mode = clothes_gate_mode(CONFIG)
-        if not fresh:
-            system.state.clothes_gate_token = object()
-        system.state.clothes_gate_time = now
-        system.state.clothes_gate_pass = True
-        return True
+    def _fresh_token(self, now, mode):
+        if self._mode != mode:
+            self._reset(mode)
+        if 0 <= now - self.passed_at <= clothes_gate_hold_seconds():
+            return self._token
+        return None
 
-    if retain and fresh:
-        return True
+    def current_token(self, now=None):
+        with self._lock:
+            return self._fresh_token(time.time() if now is None else now, clothes_gate_mode(CONFIG))
 
-    system.state.clothes_gate_pass = False
-    system.state.clothes_gate_time = 0.0
-    system.state.clothes_gate_token = None
-    return False
+    def icon_status(self, now=None):
+        """Return the helmet and vest icon states in display order."""
+        with self._lock:
+            now = time.time() if now is None else now
+            mode = clothes_gate_mode(CONFIG)
+            if mode == "helmet_only":
+                passed = self._fresh_token(now, mode) is not None
+                return passed, passed
+            if self._mode != mode:
+                self._reset(mode)
+            hold = clothes_gate_hold_seconds()
+            helmet_valid = self._helmet_passed_at is not None and 0 <= now - self._helmet_passed_at <= hold
+            vest_valid = self._vest_passed_at is not None and 0 <= now - self._vest_passed_at <= hold
+            return helmet_valid, vest_valid
+
+    def observe(self, clothes_state, now=None, *, retain=False, stream=None, missing_helmet=False, missing_vest=False):
+        with self._lock:
+            if stream is not None and stream is not self.stream:
+                return False
+            now = time.time() if now is None else now
+            mode = clothes_gate_mode(CONFIG)
+            fresh_token = self._fresh_token(now, mode)
+            vest, other, helmet = clothes_state
+            if missing_helmet:
+                self._helmet_passed_at = None
+                helmet = False
+            elif helmet:
+                self._helmet_passed_at = now
+            if missing_vest:
+                self._vest_passed_at = None
+                vest = False
+            elif vest:
+                self._vest_passed_at = now
+            self.confirmed = (vest, other, helmet)
+            if helmet and (vest or mode == "helmet_only"):
+                self._token = fresh_token if fresh_token is not None else object()
+                self.passed_at = now
+                return True
+            revoked = missing_helmet or (missing_vest and mode != "helmet_only")
+            if retain and not revoked and fresh_token is not None:
+                return True
+            self.passed_at = 0.0
+            self._token = None
+            return False
 
 
 def frame_hash(frame):
@@ -296,17 +332,13 @@ def check_in_out(system, staff_name, staff_id, camera_num, n, confidence, *, clo
                 is_check_out_action = True
 
     if CONFIG.get("Clothes_detection", False) and is_check_in_action:
-        now = time.time()
-        clothes_gate_ok = clothes_gate_token is not None and clothes_gate_is_fresh(
-            system, now, token=clothes_gate_token)
-        if not clothes_gate_ok:
-            gate_time = getattr(system.state, "clothes_gate_time", 0.0)
-            gate_age = now - gate_time if gate_time else None
-            clothes_state = getattr(system.state, "clothes", [False, False, False])
+        gate = system.state.clothes_gates[camera_num]
+        if (not camera_requires_clothes(CONFIG, camera_num, is_entry=True)
+                or clothes_gate_token is None or gate.current_token() is not clothes_gate_token):
+            gate_age = time.time() - gate.passed_at if gate.passed_at else None
             LOGGER.info(
-                f"[服裝硬閘] staff_id={staff_id} 未通過 {clothes_gate_mode(CONFIG)}，取消刷入/開門 "
-                f"clothes={clothes_state} gate_pass={getattr(system.state, 'clothes_gate_pass', False)} "
-                f"gate_age={gate_age}"
+                f"[服裝硬閘] frame={camera_num} staff_id={staff_id} 未通過 {clothes_gate_mode(CONFIG)}，取消刷入/開門 "
+                f"clothes={gate.confirmed} gate_age={gate_age}"
             )
             return None
 
@@ -702,13 +734,6 @@ def _ensure_api_retry_worker(system):
     if system is None:
         return
 
-    if not hasattr(system, "_api_retry_lock"):
-        system._api_retry_lock = threading.Lock()
-
-    worker = getattr(system, "_api_retry_thread", None)
-    if worker and worker.is_alive():
-        return
-
     def retry_worker():
         LOGGER.info("Starting persistent API FIFO queue worker...")
         while not getattr(system, "_shutdown_flag", False):
@@ -780,9 +805,14 @@ def _ensure_api_retry_worker(system):
                     system.health.set(api_queue=False)
                 time.sleep(5)
 
-    system._api_retry_thread = threading.Thread(
-        target=retry_worker, daemon=True, name="api-retry-queue")
-    system._api_retry_thread.start()
+    with _API_RETRY_START_LOCK:
+        if not hasattr(system, "_api_retry_lock"):
+            system._api_retry_lock = threading.Lock()
+        worker = getattr(system, "_api_retry_thread", None)
+        if worker is None or not worker.is_alive():
+            system._api_retry_thread = threading.Thread(
+                target=retry_worker, daemon=True, name="api-retry-queue")
+            system._api_retry_thread.start()
 
 
 def _enqueue_api_retry(func, args=(), callback=None, system=None, staff_id=None, action=None, hazard_context=None):

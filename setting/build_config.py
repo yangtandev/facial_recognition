@@ -121,6 +121,7 @@ default_config = {
     "hazard_notice_seconds": 5,
     "Clothes_show": False,
     "Clothes_model": "leeyunjai_ppe-11s.pt",
+    "Clothes_device": None,
     "Clothes_model_helmet_class": 0,
     "Clothes_model_vest_class": 4,
     "Clothes_gate_hold_seconds": 2.0,

@@ -12,7 +12,8 @@ from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import QLibraryInfo, QTimer, QSocketNotifier
 from init.function import *
 from init.hazard_notice import HazardNoticeState
-from init.ppe import (camera_checks_clothes, clothes_person_class, recognition_roi_bounds,
+from init.ppe import (PPE_INPUT_SIZE, camera_checks_clothes, camera_requires_clothes, camera_shows_clothes_icons,
+                      clothes_device_args, clothes_person_class, dual_entry_clothes_enabled, recognition_roi_bounds,
                       required_clothes_classes)
 from init.model import Detector, Comparison
 from setting.build_config import face_width_limits, face_width_percentages, recognition_filters
@@ -30,6 +31,7 @@ from ultralytics import YOLO
 from tqdm import tqdm
 import requests
 import numpy as np
+import torch
 import cv2
 from PIL import Image, ImageDraw, ImageFont
 from models import mtcnn, inception_resnet_v1
@@ -105,16 +107,16 @@ def put_chinese_text(img, text, position, font_path, font_size, color, backgroun
 class CameraSystem:
     def __init__(self, ip, frame_num, n, system, config_data):
         self.system = system
-        self.camera = VideoCapture(ip, config_data=config_data)
+        self.camera = VideoCapture(ip, config_data=config_data,
+                                   low_latency=dual_entry_clothes_enabled(config_data), frame_num=frame_num)
         self.frame_num = frame_num
         self.stop_threads = False
         self.show_frame = np.empty((0, 0, 3), dtype=np.uint8)
         self.speak_time = 0
         self.save_img_time = {}
         self.save_name_last = ""
-        helmet_only = not clothes_requires_vest(CONFIG)
-        self.clothes_de = self.frame_num == 0 and (
-            CONFIG.get("Clothes_show", False) or (helmet_only and CONFIG.get("Clothes_detection", False)))
+        self.clothes_gate = system.state.clothes_gates[frame_num]
+        self.clothes_de = camera_shows_clothes_icons(config_data, frame_num)
         self.last_visitor_face_img = None
         self.detect = Detector(frame_num, system)
         self.compar = Comparison(frame_num, system)
@@ -186,8 +188,15 @@ class CameraSystem:
             if getattr(self.system, "health", None) is not None:
                 self.system.health.pulse(f"capture:{self.frame_num}")
             original_frame = self.camera.read()
+            if self.stop_threads:
+                return
             if original_frame is None or original_frame.size == 0:
-                self.system.state.frame[self.frame_num] = None
+                if self.system.state.frame[self.frame_num] is not None:
+                    self.system.state.frame[self.frame_num] = None
+                    self.system.state.frame_high_res[self.frame_num] = None
+                    self.show_frame = np.empty((0, 0, 3), dtype=np.uint8)
+                    self.clothes_gate.stream_lost()
+                    self.system.state.frame_data[self.frame_num] = None
                 time.sleep(0.01)
                 continue
 
@@ -234,8 +243,8 @@ class CameraSystem:
                 vis_ratio = POTENTIAL_MISS_RATIO
 
                 # [2026-04-30 Fix] 預先定義 passed_gate 避免 UnboundLocalError
-                need_check_clothes = self.frame_num == 0 and self._is_entry_active() and CONFIG.get("Clothes_detection", False)
-                is_clothes_pass = clothes_gate_is_fresh(self.system)
+                need_check_clothes = camera_requires_clothes(CONFIG, self.frame_num, self._is_entry_active())
+                is_clothes_pass = self.clothes_gate.current_token() is not None
                 passed_gate = (not need_check_clothes) or is_clothes_pass
 
                 if current_width >= (target_min * vis_ratio):
@@ -406,14 +415,17 @@ class CameraSystem:
             self.win.my_thread.signal_update_visibility.connect(
                 self.win.update_visibility)
 
+        showing_video = False
         while not self.stop_threads:
-            if self.show_frame.shape[0] == 0:
-                time.sleep(0.2)
-                continue
             try:
                 self._sync_window_title()
-                self.win.my_thread.signal_update_img.emit(
-                    self.win.img1, self.show_main())
+                frame = self.show_frame
+                if frame.size:
+                    self.win.my_thread.signal_update_img.emit(self.win.img1, self.show_main(frame))
+                    showing_video = True
+                elif showing_video:
+                    self.win.my_thread.signal_update_img.emit(self.win.img1, QPixmap())
+                    showing_video = False
                 self.win.my_thread.signal_update_img.emit(
                     self.win.img2, self.shwo_head())
 
@@ -446,8 +458,8 @@ class CameraSystem:
                 pass
             time.sleep(0.065)
 
-    def show_main(self):
-        show_img = self.show_frame.copy()
+    def show_main(self, frame=None):
+        show_img = (self.show_frame if frame is None else frame).copy()
         clothes_active = camera_checks_clothes(CONFIG, self.frame_num) and self._is_entry_active()
         if recognition_filters(CONFIG)["center"]:
             left, right = recognition_roi_bounds(show_img.shape[1], clothes_active=clothes_active)
@@ -464,8 +476,8 @@ class CameraSystem:
 
         # [2026-02-03 Fix] 入口衣著不合格時，強制隱藏大頭貼
         # 修正：改用 _is_entry_active() 以支援單鏡頭排程切換
-        need_check_clothes = self.frame_num == 0 and self._is_entry_active() and CONFIG.get("Clothes_detection", False)
-        is_clothes_pass = clothes_gate_is_fresh(self.system)
+        need_check_clothes = camera_requires_clothes(CONFIG, self.frame_num, self._is_entry_active())
+        is_clothes_pass = self.clothes_gate.current_token() is not None
         if need_check_clothes and not is_clothes_pass:
             # 若為辨識成功狀態但沒穿衣服，暫時視為 None 以隱藏照片
             # 但若原本就是 VISITOR 或 None，則保持原樣 (交給下方邏輯處理)
@@ -487,9 +499,11 @@ class CameraSystem:
         return QPixmap(path)
 
     def show_save(self):
-        status = "G" if clothes_gate_is_fresh(self.system) else "R"
-        return (QPixmap(f'{main_path}/other/helmet_{status}.png'),
-                QPixmap(f'{main_path}/other/vest_{status}.png'))
+        helmet, vest = self.clothes_gate.icon_status()
+        helmet_status = "G" if helmet else "R"
+        vest_status = "G" if vest else "R"
+        return (QPixmap(f'{main_path}/other/helmet_{helmet_status}.png'),
+                QPixmap(f'{main_path}/other/vest_{vest_status}.png'))
 
     def show_hint(self):
         # Show side-panel hints from the potential-miss threshold.
@@ -514,8 +528,8 @@ class CameraSystem:
         # [2026-02-03 Fix] 顯示邏輯：若被衣著檢查攔截，UI 提示也應改為 "請正確著裝"
         # 修正：只有在 "偵測到人" (current_class != None) 時才檢查衣著並攔截
         # 修正 (User Feedback): 左側欄位空間不足，"請正確著裝" 會被切掉。改回顯示 "辨識中" 即可 (主畫面已有提示)。
-        need_check_clothes = self.frame_num == 0 and self._is_entry_active() and CONFIG.get("Clothes_detection", False)
-        is_clothes_pass = clothes_gate_is_fresh(self.system)
+        need_check_clothes = camera_requires_clothes(CONFIG, self.frame_num, self._is_entry_active())
+        is_clothes_pass = self.clothes_gate.current_token() is not None
 
         if current_class == "__VISITOR__":
             return 'color: rgb(0, 0, 255); background-color: rgb(255, 255, 255); font: 24pt "微軟正黑體";', "訪客"
@@ -604,16 +618,15 @@ class CameraSystem:
     def terminate(self, event):
         print(f"Terminating CameraSystem for window {self.frame_num}...")
         self.stop_threads = True
+        self.compar.terminate()
+        self.detect.terminate()
 
         # [2026-01-19 Fix] Wait for UI thread worker
         if hasattr(self, 'win') and hasattr(self.win, 'my_thread'):
             self.win.my_thread.exit()
             self.win.my_thread.wait(100)  # Wait max 100ms
 
-        # Terminate components
         self.camera.terminate()
-        self.detect.terminate()
-        self.compar.terminate()
 
         event.accept()
 
@@ -644,7 +657,6 @@ class GlobalState:
     frame: List[Any] = None
     frame_mtcnn: List[Any] = None
     frame_high_res: List[Any] = None
-    frame_mtcnn_high_res: List[Any] = None
     success_frame: List[Any] = None
     # [2026-01-19 Feature] Snapshot metadata for debugging
     success_metadata: List[Any] = None
@@ -652,11 +664,7 @@ class GlobalState:
     success_snapshot: List[Any] = None
     # [2026-02-10 Feature] Sync In/Out direction from check_in_out
     last_direction: List[str] = None
-    clothes: List[bool] = None
-    clothes_gate_pass: bool = False
-    clothes_gate_time: float = 0.0
-    clothes_gate_token: object = None
-    clothes_gate_mode: str = "helmet_and_vest"
+    clothes_gates: List[ClothesGateState] = None
     check_time: Dict[str, List[Any]] = None
     features_dict: Dict[str, Any] = None
     profile_dict: Dict[str, str] = None
@@ -688,14 +696,15 @@ class FaceRecognitionSystem:
         self.state.same_width = [0] * self.n_camera
         self.state.same_class = ["None"] * self.n_camera
         self.state.frame, self.state.frame_mtcnn = [None, None], [None, None]
-        self.state.frame_high_res, self.state.frame_mtcnn_high_res = [
-            None, None], [None, None]
+        self.state.frame_high_res = [None, None]
         self.state.success_frame = [None, None]
         self.state.success_metadata = [None, None]  # Initialize
         # [2026-01-24 Fix] 原子打包 (frame, metadata)
         self.state.success_snapshot = [None, None]
         self.state.last_direction = ["In", "Out"]  # Default directions
-        reset_clothes_gate(self)
+        self.state.clothes_gates = [ClothesGateState() for _ in CAMERA]
+        self.clothes_model_lock = threading.Lock()
+        self.secondary_clothes_model_lock = threading.Lock()
         self.state.check_time, self.state.features_dict, self.state.profile_dict = {}, {}, {}
         self.state.part_features = {}  # Initialize empty
         self.state.display_history = [[], []]
@@ -753,24 +762,75 @@ class FaceRecognitionSystem:
             if not model_path.exists():
                 raise FileNotFoundError(f"模型檔案不存在: {model_path}")
 
+            device_args = clothes_device_args(CONFIG)
+            device = device_args.get("device")
             model = getattr(self, 'model_clothes', None)
-            if model is None or getattr(self, '_clothes_model_name', None) != model_name:
+            same_model = (getattr(self, '_clothes_model_name', None) == model_name
+                          and getattr(self, '_clothes_model_device', None) == device)
+            if model is None or not same_model:
                 model = YOLO(model_path, task='detect')
             required = required_clothes_classes(CONFIG)
-            if any(cls not in model.names for cls in required):
-                raise ValueError(f"模型缺少所需 PPE 類別: {required}; available={model.names}")
-            person_class = clothes_person_class(model.names)
-            if person_class is None or person_class in required:
-                raise ValueError(f"模型缺少獨立的 person 類別: {model.names}")
+
+            def validate(candidate):
+                if any(cls not in candidate.names for cls in required):
+                    raise ValueError(f"模型缺少所需 PPE 類別: {required}; available={candidate.names}")
+                person_class = clothes_person_class(candidate.names)
+                if person_class is None or person_class in required:
+                    raise ValueError(f"模型缺少獨立的 person 類別: {candidate.names}")
+
+            validate(model)
+            secondary = None
+            if os.environ.get("PPE_PARALLEL", "1") == "1" and dual_entry_clothes_enabled(CONFIG):
+                try:
+                    secondary = getattr(self, "secondary_clothes_model", None) if same_model else None
+                    if secondary is None:
+                        secondary = YOLO(model_path, task="detect")
+                    validate(secondary)
+                    sample = np.zeros((PPE_INPUT_SIZE, PPE_INPUT_SIZE, 3), dtype=np.uint8)
+                    for candidate in (model, secondary):
+                        if candidate.predictor is None:
+                            candidate.predict(source=sample, imgsz=PPE_INPUT_SIZE, verbose=False, save=False,
+                                              **device_args)
+                except Exception as e:
+                    secondary = None
+                    LOGGER.warning("雙模型服裝辨識初始化失敗，改用共用模型: %s", e)
+
+            # CPU predictor initialization can reset PyTorch's process-wide thread count.
+            self._set_parallel_clothes_cpu_threads(secondary is not None and model.predictor.device.type == "cpu")
+            self.secondary_clothes_model = secondary
             self.model_clothes = model
             self._clothes_model_name = model_name
+            self._clothes_model_device = device
             self.health.set(models=True)
-            LOGGER.info("衣著辨識模型載入成功。")
+            active_device = getattr(getattr(model, "predictor", None), "device", device)
+            LOGGER.info("衣著辨識模型載入成功。模式=%s 裝置=%s",
+                        "逐鏡頭雙模型" if secondary is not None else "共用模型", active_device or "auto")
 
         except Exception as e:
+            self._set_parallel_clothes_cpu_threads(False)
+            self.secondary_clothes_model = None
             self.model_clothes = None
             self.health.set(models=False)
             LOGGER.error(f"載入衣著模型失敗: {e}")
+
+    def _set_parallel_clothes_cpu_threads(self, enabled):
+        previous = getattr(self, "_clothes_cpu_threads_before_parallel", None)
+        if enabled:
+            current = torch.get_num_threads()
+            if previous is None:
+                previous = self._clothes_cpu_threads_before_parallel = current
+            limit = min(previous, 4)
+            if current != limit:
+                torch.set_num_threads(limit)
+        elif previous is not None:
+            torch.set_num_threads(previous)
+            self._clothes_cpu_threads_before_parallel = None
+
+    def clothes_model_for(self, frame_num):
+        secondary = getattr(self, "secondary_clothes_model", None)
+        if frame_num == 1 and secondary is not None:
+            return secondary, self.secondary_clothes_model_lock
+        return getattr(self, "model_clothes", None), self.clothes_model_lock
 
     def _is_network_available(self, timeout=3):
         """[2026-04-24] Quick TCP connect test to the server SSH port."""
@@ -1517,11 +1577,16 @@ class FaceRecognitionSystem:
             # [2026-02-06 Fix] Sync init.model CONFIG global variable
             # Detector logic in init/model.py relies on its own CONFIG copy.
             init.model.CONFIG = CONFIG
-            reset_clothes_gate(self)
-            if CONFIG.get("Clothes_show", False) or CONFIG.get("Clothes_detection", False):
-                self.load_clothes_model()
-            else:
-                self.health.set(models=True)
+            self.state.clothes_gates = [ClothesGateState() for _ in CAMERA]
+            self.state.frame = [None] * len(self.state.clothes_gates)
+            self.state.frame_data = [None] * len(self.state.clothes_gates)
+            with self.clothes_model_lock, self.secondary_clothes_model_lock:
+                if CONFIG.get("Clothes_show", False) or CONFIG.get("Clothes_detection", False):
+                    self.load_clothes_model()
+                else:
+                    self.secondary_clothes_model = None
+                    self._set_parallel_clothes_cpu_threads(False)
+                    self.health.set(models=True)
 
             LOGGER.info(
                 "Synced configuration to function and init.model modules.")

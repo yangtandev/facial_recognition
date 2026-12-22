@@ -1,12 +1,14 @@
-import queue
+from contextlib import contextmanager
 import subprocess
 import threading
 import time
 import cv2
 import numpy as np
-import os
-import signal
-from urllib.parse import urlparse
+
+from init.log import LOGGER
+
+LIVE_FRAME_FPS = 12
+MAX_STREAM_DRIFT_SECONDS = 3.0
 
 # --- Hardware Acceleration Auto-Detection ---
 
@@ -41,10 +43,6 @@ def get_best_hw_accel():
     _best_decoder_info['name'] = 'cpu'
     return 'cpu'
 
-def _ignore_sigint():
-    """Function to be called in the child process to ignore SIGINT."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-
 # --- VideoCapture Class ---
 
 class VideoCapture:
@@ -52,9 +50,14 @@ class VideoCapture:
     Custom VideoCapture class using FFmpeg. It auto-detects and attempts to use 
     hardware acceleration, falling back to a robust MJPEG pipe if HW fails.
     """
-    def __init__(self, rtsp_url, config_data=None):
+    def __init__(self, rtsp_url, config_data=None, *, low_latency=False, frame_num=None):
         self.rtsp_url = rtsp_url
-        self.q = queue.Queue(maxsize=2)
+        self._frames = threading.Condition()
+        self._latest_frame = None
+        self._generation = 0
+        self._read_generation = 0
+        self.low_latency = low_latency
+        self.frame_num = frame_num
         self.stop_threads = False
         self.proc = None
         self.config = config_data or {}
@@ -88,6 +91,94 @@ class VideoCapture:
             '-rtsp_flags', 'prefer_tcp',
             '-timeout', self._connect_timeout_us(),
         ]
+
+    def _live_output_options(self):
+        if not self.low_latency:
+            return []
+        fps = LIVE_FRAME_FPS
+        # Select real frames before the raw pipe or MJPEG encoder; never duplicate a frame.
+        expression = rf"select=isnan(t)+isnan(prev_selected_t)+gt(floor(t*{fps})\,floor(prev_selected_t*{fps}))"
+        return ["-map", "0:v:0", "-vf", expression, "-vsync", "0"]
+
+    def _publish_frame(self, generation, frame):
+        with self._frames:
+            if generation == self._generation:
+                self._latest_frame = frame
+                self._frames.notify()
+
+    def _invalidate_stream(self, generation):
+        with self._frames:
+            if generation != self._generation:
+                return
+            self._generation += 1
+            self._latest_frame = None
+            self._frames.notify_all()
+
+    def _monitor_progress(self, proc, generation):
+        best_offset = last_media_time = None
+        behind = 0
+        for line in proc.stderr:
+            if self.stop_threads or generation != self._generation:
+                return
+            key, _, value = line.strip().partition(b"=")
+            if key != b"out_time_us":
+                continue
+            try:
+                media_time = int(value) / 1_000_000
+            except ValueError:
+                continue
+            offset = time.monotonic() - media_time
+            if best_offset is None or media_time < last_media_time:
+                best_offset, behind = offset, 0
+            best_offset = min(best_offset, offset)
+            last_media_time = media_time
+            drift = offset - best_offset
+            behind = behind + 1 if drift >= MAX_STREAM_DRIFT_SECONDS else 0
+            if behind >= 2:
+                LOGGER.warning("攝影機畫面持續積壓，重新連線: frame=%s drift=%.2fs", self.frame_num, drift)
+                self._invalidate_stream(generation)
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                return
+
+    @contextmanager
+    def _ffmpeg(self, command):
+        if self.low_latency:
+            command = [command[0], "-nostats", "-stats_period", "1", "-progress", "pipe:2", *command[1:]]
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE if self.low_latency else subprocess.DEVNULL,
+                                start_new_session=True)
+        self.proc = proc
+        generation = self._generation
+        monitor = None
+        try:
+            if self.low_latency:
+                monitor = threading.Thread(target=self._monitor_progress, args=(proc, generation), daemon=True)
+                monitor.start()
+            yield proc, generation
+        finally:
+            self._invalidate_stream(generation)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            if monitor is not None:
+                monitor.join(timeout=1)
+                if not monitor.is_alive():
+                    proc.stderr.close()
+            self.proc = None
 
     def _get_video_info_for_raw_pipeline(self):
         """Uses ffprobe to get resolution needed for the raw video pipeline."""
@@ -141,31 +232,22 @@ class VideoCapture:
             
         command.extend([
             '-i', self.rtsp_url,
+            *self._live_output_options(),
             '-f', 'rawvideo',
             '-pix_fmt', 'bgr24',
             '-'
         ])
 
-        self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=_ignore_sigint)
-        
         frame_size = self.width * self.height * 3
-        print(f"{pipeline_type}: FFmpeg process started. Reading {frame_size} byte raw frames ({self.width}x{self.height}).")
-
-        while not self.stop_threads:
-            in_bytes = self.proc.stdout.read(frame_size)
-            if not in_bytes:
-                print(f"{pipeline_type}: FFmpeg stdout pipe closed unexpectedly.")
-                return False
-            if len(in_bytes) != frame_size:
-                print(f"{pipeline_type}: Warning: Incomplete frame (expected {frame_size}, got {len(in_bytes)}). Dropping.")
-                continue
-
-            frame = np.frombuffer(in_bytes, dtype=np.uint8).reshape((self.height, self.width, 3))
-            if frame is not None:
-                if self.q.full(): self.q.get_nowait()
-                self.q.put(frame)
-        
-        return True # Loop exited because of stop_threads
+        with self._ffmpeg(command) as (proc, generation):
+            print(f"{pipeline_type}: FFmpeg process started. Reading {frame_size} byte raw frames ({self.width}x{self.height}).")
+            while not self.stop_threads and generation == self._generation:
+                in_bytes = proc.stdout.read(frame_size)
+                if len(in_bytes) != frame_size:
+                    break
+                frame = np.frombuffer(in_bytes, dtype=np.uint8).reshape((self.height, self.width, 3))
+                self._publish_frame(generation, frame)
+            return self.stop_threads or generation != self._generation
 
     def _start_sw_mjpeg_pipeline(self):
         """Starts the robust but slower MJPEG software pipeline."""
@@ -175,26 +257,27 @@ class VideoCapture:
             *self._rtsp_input_options(),
             '-flags', 'low_delay', # [2026-01-13 Latency Fix]
             '-i', self.rtsp_url,
+            *self._live_output_options(),
             '-f', 'image2pipe', '-c:v', 'mjpeg', '-q:v', '2', '-'
         ]
-        self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=_ignore_sigint)
-        
-        image_buffer = bytearray()
-        while not self.stop_threads:
-            chunk = self.proc.stdout.read(4096)
-            if not chunk:
-                print("Software MJPEG: FFmpeg stdout pipe closed. Will attempt to reconnect.")
-                return False
-
-            image_buffer.extend(chunk)
-            a, b = image_buffer.find(b'\xff\xd8'), image_buffer.find(b'\xff\xd9')
-            if a != -1 and b != -1 and b > a:
-                frame = cv2.imdecode(np.frombuffer(image_buffer[a:b+2], dtype=np.uint8), cv2.IMREAD_COLOR)
-                image_buffer = image_buffer[b+2:]
-                if frame is not None:
-                    if self.q.full(): self.q.get_nowait()
-                    self.q.put(frame)
-        return True # Loop exited because of stop_threads
+        with self._ffmpeg(command) as (proc, generation):
+            image_buffer = bytearray()
+            while not self.stop_threads and generation == self._generation:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                image_buffer.extend(chunk)
+                a = image_buffer.find(b'\xff\xd8')
+                if a == -1:
+                    image_buffer = image_buffer[-1:]
+                    continue
+                b = image_buffer.find(b'\xff\xd9', a + 2)
+                if b != -1:
+                    frame = cv2.imdecode(np.frombuffer(image_buffer[a:b+2], dtype=np.uint8), cv2.IMREAD_COLOR)
+                    image_buffer = image_buffer[b+2:]
+                    if frame is not None:
+                        self._publish_frame(generation, frame)
+            return self.stop_threads or generation != self._generation
 
     def _reader_manager(self):
         """Manages the video pipeline, attempting HW accel first, then err-tolerant raw, then SW MJPEG."""
@@ -226,35 +309,31 @@ class VideoCapture:
 
             except Exception as e:
                 print(f"Unhandled error in reader manager: {e}")
-            finally:
-                if self.proc:
-                    # Clean up the process if it's still running
-                    if self.proc.poll() is None:
-                        print(f"FFmpeg process {self.proc.pid} still running. Sending SIGTERM.")
-                        self.proc.terminate()
-                        try:
-                            self.proc.wait(timeout=1)
-                        except subprocess.TimeoutExpired:
-                            print(f"FFmpeg process {self.proc.pid} did not terminate in time. Sending SIGKILL.")
-                            self.proc.kill()
-                    self.proc = None # Clear handle
-            
             if not self.stop_threads:
                 delay = self._reconnect_delay()
                 print(f"Pipeline ended. Reconnecting in {delay:g} seconds...")
                 time.sleep(delay)
 
     def read(self):
-        """Retrieves the latest frame from the queue."""
-        try:
-            return self.q.get(timeout=2)
-        except queue.Empty:
-            return None
+        """Return only the newest frame and signal a discontinuity before using a new stream."""
+        with self._frames:
+            ready = self._frames.wait_for(
+                lambda: self.stop_threads or self._latest_frame is not None or self._read_generation != self._generation,
+                timeout=2)
+            if self._read_generation != self._generation:
+                self._read_generation = self._generation
+                return None
+            if not ready or self.stop_threads:
+                return None
+            frame, self._latest_frame = self._latest_frame, None
+            return frame
 
     def terminate(self):
         """Stops the reader thread and terminates the FFmpeg subprocess gracefully."""
         print(f"Terminating camera connection to {self.rtsp_url}...")
-        self.stop_threads = True
+        with self._frames:
+            self.stop_threads = True
+            self._frames.notify_all()
         
         # [2026-01-19 Fix] Avoid race condition between terminate() and _reader_manager()
         # Instead of killing manually and waiting here, we send a signal to interrupt

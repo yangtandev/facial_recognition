@@ -5,14 +5,37 @@ CLOTHES_GATE_MODES = (DEFAULT_CLOTHES_GATE_MODE, "helmet_only")
 HELMET_MIN_CONFIDENCE = 0.50
 PERSON_MIN_CONFIDENCE = 0.40
 VEST_MIN_CONFIDENCE = 0.25
+VEST_RECHECK_CONFIDENCE = 0.50
 PPE_CONFIRMATION_FRAMES = 3
 PPE_INPUT_SIZE = 640
 PPE_ZOOM_INPUT_SIZE = 960
 PERSON_TO_FACE_WIDTH = 2.25
 
 
+def dual_entry_clothes_enabled(config):
+    schedule = config.get("Schedule", {})
+    cameras = config.get("cameraIP", {})
+    first, second = cameras.get("in_camera"), cameras.get("out_camera")
+    return bool(config.get("Clothes_detection") and schedule.get("enabled")
+                and schedule.get("mode") == "always_in"
+                and first and second and first != "0" and second != "0" and first != second)
+
+
 def camera_checks_clothes(config, frame_num):
-    return frame_num == 0 and bool(config.get("Clothes_show") or config.get("Clothes_detection"))
+    if frame_num == 0:
+        return bool(config.get("Clothes_show") or config.get("Clothes_detection"))
+    return frame_num == 1 and dual_entry_clothes_enabled(config)
+
+
+def camera_requires_clothes(config, frame_num, is_entry):
+    return bool(is_entry and config.get("Clothes_detection") and camera_checks_clothes(config, frame_num))
+
+
+def camera_shows_clothes_icons(config, frame_num):
+    if dual_entry_clothes_enabled(config) and frame_num in (0, 1):
+        return True
+    return frame_num == 0 and bool(config.get("Clothes_show") or (
+        config.get("Clothes_detection") and not clothes_requires_vest(config)))
 
 
 def recognition_roi_bounds(width, *, clothes_active=False):
@@ -67,6 +90,11 @@ def clothes_person_class(names):
     return next((index for index, name in names.items() if name.strip().casefold() == "person"), None)
 
 
+def clothes_device_args(config):
+    device = config.get("Clothes_device")
+    return {"device": device} if device is not None else {}
+
+
 def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_zoom=False):
     """Detect PPE on one unambiguous person in the central entry area."""
     classes = required_clothes_classes(config)
@@ -87,14 +115,17 @@ def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_z
               for index, name in model.names.items()}
     absence_classes = {index: kind for index, label in labels.items()
                        for cls, (kind, _) in equipment.items() if label == "no" + labels[cls]}
+    device_args = clothes_device_args(config)
 
-    def inspect(input_size):
+    def inspect(input_size, *, full_frame=False):
+        image, x_offset = (frame, 0) if full_frame else (crop, left)
         predictions = []
-        result = model(source=crop, imgsz=input_size, iou=0.45, conf=VEST_MIN_CONFIDENCE, verbose=False)[0]
+        result = model(source=image, imgsz=input_size, iou=0.45, conf=VEST_MIN_CONFIDENCE,
+                       verbose=False, **device_args)[0]
         for det in result.boxes:
             x1, y1, x2, y2 = map(int, det.xyxy[0].tolist())
             if x2 > x1 and y2 > y1:
-                predictions.append((int(det.cls), float(det.conf[0]), (x1 + left, y1, x2 + left, y2)))
+                predictions.append((int(det.cls), float(det.conf[0]), (x1 + x_offset, y1, x2 + x_offset, y2)))
 
         people = [box for cls, score, box in predictions if cls == person_class and score >= PERSON_MIN_CONFIDENCE]
         centered = [box for box in people if left <= (box[0] + box[2]) / 2 < right]
@@ -106,7 +137,7 @@ def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_z
                and py1 < box[3] and box[1] < py2 for box in people):
             return None, {}, {}, True
         # A person visible only along a cut edge can have their midpoint shifted into the crop.
-        if px1 <= left + 1 or px2 >= right - 1:
+        if not full_frame and (px1 <= left + 1 or px2 >= right - 1):
             half_margin = crop_width / 4
             if not left + half_margin <= (px1 + px2) / 2 <= right - half_margin:
                 return None, {}, {}, False
@@ -134,7 +165,7 @@ def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_z
             if cls in equipment:
                 if score > positive.get(kind, {}).get("conf", 0):
                     positive[kind] = {"conf": score, "box": box,
-                                      "source": f"central_crop_{input_size}"}
+                                      "source": "full_frame" if full_frame else f"central_crop_{input_size}"}
             else:
                 absent[kind] = max(absent.get(kind, 0), score)
         return person, positive, absent, False
@@ -170,6 +201,25 @@ def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_z
 
     conflicts = [kind for kind, prediction in positive.items()
                  if absent.get(kind, 0) >= prediction["conf"]]
+    details = {**positive, "absence": absent, "contradictions": conflicts}
+    vest = positive.get("vest")
+    if vest is not None and "vest" not in conflicts:
+        vx1, _, vx2, _ = vest["box"]
+        px1, _, px2, _ = person
+        spans_person = vx1 <= px1 and vx2 >= px2 and vx2 - vx1 > px2 - px1
+        if vest["conf"] < VEST_RECHECK_CONFIDENCE or spans_person:
+            # A weak or oversized crop prediction can mistake a shirt for a vest.
+            wide_person, wide_gear, wide_absence, _ = inspect(PPE_INPUT_SIZE, full_frame=True)
+            same_person = (clothes_target_continues(person, wide_person)
+                           and (face_box is None or face_matches_clothes_target(face_box, wide_person)))
+            confirmed_vest = wide_gear.get("vest", {}).get("conf", 0)
+            missing_vest = wide_absence.get("vest", 0)
+            accepted = same_person and confirmed_vest > missing_vest
+            details["vest_recheck"] = {"accepted": accepted, "same_person": same_person,
+                                       "vest_conf": confirmed_vest, "no_vest_conf": missing_vest}
+            if not accepted:
+                conflicts.append("vest")
+
     observed = ["vest" in positive and "vest" not in conflicts, False,
                 "helmet" in positive and "helmet" not in conflicts]
-    return person, observed, {**positive, "absence": absent, "contradictions": conflicts}
+    return person, observed, details
