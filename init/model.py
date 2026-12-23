@@ -29,11 +29,11 @@ from init.function import (
     check_in_out,
 )
 from init.mediapipe_handler import MediaPipeHandler
-from setting.build_config import face_width_limits, recognition_filters
-from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, camera_checks_clothes,
-                      camera_requires_clothes, clothes_gate_mode, clothes_requires_vest,
-                      clothes_target_continues, detect_person_ppe,
-                      face_matches_clothes_target, recognition_roi_bounds)
+from setting.build_config import HELMET_MIN_CONFIDENCE, clothes_thresholds, face_width_limits, recognition_filters
+from init.ppe import (
+    camera_checks_clothes, camera_requires_clothes, clothes_gate_mode, clothes_requires_vest,
+    clothes_target_continues, detect_person_ppe, face_matches_clothes_target, recognition_roi_bounds,
+)
 
 
 @nb.jit
@@ -156,6 +156,7 @@ class Detector:
         previous_ppe_mode = None
         previous_ppe_stream = None
         clothes_hits = [0, 0, 0]
+        confirmation_frames = clothes_thresholds(CONFIG)["Clothes_confirmation_frames"]
         ppe_too_far = False
         trace_env = os.environ.get("PPE_TRACE")
         trace_enabled = trace_env == "1" if trace_env is not None else CONFIG.get("PPE_trace") is True
@@ -297,10 +298,10 @@ class Detector:
                                                     and (absence.get("vest", 0) > 0 or
                                                          "vest" in current_clothes_details.get("contradictions", ())))
                                     clothes_hits = [
-                                        min(hits + 1, PPE_CONFIRMATION_FRAMES) if detected else 0
+                                        min(hits + 1, confirmation_frames) if detected else 0
                                         for hits, detected in zip(clothes_hits, observed_clothes)
                                     ]
-                                    confirmed_clothes = [hits == PPE_CONFIRMATION_FRAMES for hits in clothes_hits]
+                                    confirmed_clothes = [hits == confirmation_frames for hits in clothes_hits]
                                     self.clothes_gate.observe(
                                         confirmed_clothes, stream=stream, retain=same_target,
                                         missing_helmet=missing_helmet, missing_vest=missing_vest)
@@ -314,6 +315,7 @@ class Detector:
                                 "session": ppe_trace_session,
                                 "frame_num": self.frame_num,
                                 "seq": ppe_trace_seq,
+                                "confirmation_frames": confirmation_frames,
                                 "wait_ms": wait_ms,
                                 "inference_ms": inference_ms,
                                 "timestamp": datetime.fromtimestamp(now, self.TIMEZONE).isoformat(),

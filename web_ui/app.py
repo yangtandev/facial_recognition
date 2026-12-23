@@ -5,7 +5,9 @@ import subprocess
 import signal
 from ota.core import overlay_config, save_config
 from init.ppe import CLOTHES_GATE_MODES, DEFAULT_CLOTHES_GATE_MODE
-from setting.build_config import RECOGNITION_FILTERS, face_width_percentages, recognition_filters
+from setting.build_config import (
+    CLOTHES_THRESHOLD_FIELDS, RECOGNITION_FILTERS, clothes_thresholds, face_width_percentages, recognition_filters,
+)
 
 app = Flask(__name__)
 app.secret_key = 'facial_recognition_secret_key_2026'
@@ -40,7 +42,8 @@ def add_header(response):
 def index():
     if not session.get('logged_in'):
         return render_template('login.html')
-    return render_template('index.html', recognition_filter_options=RECOGNITION_FILTERS)
+    return render_template('index.html', recognition_filter_options=RECOGNITION_FILTERS,
+                           clothes_threshold_fields=CLOTHES_THRESHOLD_FIELDS)
 
 
 @app.route('/login', methods=['POST'])
@@ -59,6 +62,7 @@ def get_config():
         return jsonify({"error": "Unauthorized"}), 401
     config = load_config()
     config["recognition_filters"] = recognition_filters(config)
+    config.update(clothes_thresholds(config))
     in_min, out_min, maximum = face_width_percentages(config)
     config.setdefault("inCamera", {})["min_face_percent"] = in_min
     config.setdefault("outCamera", {})["min_face_percent"] = out_min
@@ -84,6 +88,7 @@ def update_config():
             return jsonify({"success": False, "message": "辨識過濾設定須為有效的開關。"}), 400
         if new_config.get("Clothes_gate_mode", DEFAULT_CLOTHES_GATE_MODE) not in CLOTHES_GATE_MODES:
             return jsonify({"success": False, "message": "服裝通過條件須選擇只需安全帽或安全帽＋反光背心。"}), 400
+        clothes_thresholds(new_config, strict=True)
 
         for key in ("inCamera", "outCamera"):
             camera = new_config.get(key)

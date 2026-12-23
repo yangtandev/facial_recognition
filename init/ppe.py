@@ -1,12 +1,12 @@
 """Shared PPE configuration without loading cameras or inference libraries."""
 
+from setting.build_config import VEST_MIN_CONFIDENCE, clothes_thresholds
+
 DEFAULT_CLOTHES_GATE_MODE = "helmet_and_vest"
 CLOTHES_GATE_MODES = (DEFAULT_CLOTHES_GATE_MODE, "helmet_only")
-HELMET_MIN_CONFIDENCE = 0.50
 PERSON_MIN_CONFIDENCE = 0.40
-VEST_MIN_CONFIDENCE = 0.25
+ABSENCE_MIN_CONFIDENCE = 0.50
 VEST_RECHECK_CONFIDENCE = 0.50
-PPE_CONFIRMATION_FRAMES = 3
 PPE_INPUT_SIZE = 640
 PPE_ZOOM_INPUT_SIZE = 960
 PERSON_TO_FACE_WIDTH = 2.25
@@ -106,11 +106,15 @@ def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_z
         return None, [False, False, False], {}
     crop = frame[:, left:right]
     crop_width = right - left
+    thresholds = clothes_thresholds(config)
     equipment = {
         index: (kind, threshold)
         for index, (kind, threshold) in zip(classes, (
-            ("helmet", HELMET_MIN_CONFIDENCE), ("vest", VEST_MIN_CONFIDENCE)))
+            ("helmet", thresholds["Clothes_helmet_min_confidence"]),
+            ("vest", thresholds["Clothes_vest_min_confidence"])))
     }
+    # Keep the existing prefilter unless a positive threshold needs weaker candidates.
+    model_min_conf = min(VEST_MIN_CONFIDENCE, *(threshold for _, threshold in equipment.values()))
     labels = {index: "".join(c for c in name.casefold() if c.isalnum())
               for index, name in model.names.items()}
     absence_classes = {index: kind for index, label in labels.items()
@@ -120,7 +124,7 @@ def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_z
     def inspect(input_size, *, full_frame=False):
         image, x_offset = (frame, 0) if full_frame else (crop, left)
         predictions = []
-        result = model(source=image, imgsz=input_size, iou=0.45, conf=VEST_MIN_CONFIDENCE,
+        result = model(source=image, imgsz=input_size, iou=0.45, conf=model_min_conf,
                        verbose=False, **device_args)[0]
         for det in result.boxes:
             x1, y1, x2, y2 = map(int, det.xyxy[0].tolist())
@@ -146,7 +150,7 @@ def detect_person_ppe(model, frame, config, *, min_face, face_box=None, enable_z
         positive, absent = {}, {}
         for cls, score, box in predictions:
             kind = absence_classes.get(cls)
-            threshold = HELMET_MIN_CONFIDENCE
+            threshold = ABSENCE_MIN_CONFIDENCE
             if cls in equipment:
                 kind, threshold = equipment[cls]
             if kind is None or score < threshold:

@@ -3,6 +3,34 @@ import os
 
 DEFAULT_MIN_FACE_PERCENT = 16
 DEFAULT_MAX_FACE_PERCENT = 36
+PPE_CONFIRMATION_FRAMES = 3
+HELMET_MIN_CONFIDENCE = 0.50
+VEST_MIN_CONFIDENCE = 0.25
+
+# Label, default, minimum, maximum, and step for both configuration interfaces.
+CLOTHES_THRESHOLD_FIELDS = {
+    "Clothes_confirmation_frames": ("服裝連續成功幀數", PPE_CONFIRMATION_FRAMES, 1, 10, 1),
+    "Clothes_helmet_min_confidence": ("安全帽信心門檻", HELMET_MIN_CONFIDENCE, 0.01, 1.0, 0.01),
+    "Clothes_vest_min_confidence": ("反光背心信心門檻", VEST_MIN_CONFIDENCE, 0.01, 1.0, 0.01),
+}
+
+
+def clothes_thresholds(config, *, strict=False):
+    """Read PPE thresholds with defaults for older or manually edited settings."""
+    values = {}
+    for key, (label, default, minimum, maximum, step) in CLOTHES_THRESHOLD_FIELDS.items():
+        value = config.get(key, default)
+        valid = type(value) in (int, float) and minimum <= value <= maximum
+        if step == 1:
+            valid = valid and type(value) is int
+        else:
+            valid = valid and value == round(value, 2)
+        if strict and not valid:
+            unit = "整數" if step == 1 else "最多兩位小數"
+            raise ValueError(f"{label}須介於 {minimum} 至 {maximum}（{unit}）。")
+        values[key] = value if valid else default
+    return values
+
 
 # (顯示名稱, 舊版預設, 說明)
 RECOGNITION_FILTERS = {
@@ -117,6 +145,7 @@ default_config = {
     },
     "Clothes_detection": False,
     "Clothes_gate_mode": "helmet_and_vest",
+    **clothes_thresholds({}),
     "hazard_notice_enabled": False,
     "hazard_notice_seconds": 5,
     "Clothes_show": False,

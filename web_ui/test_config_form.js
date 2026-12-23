@@ -13,6 +13,7 @@ async function form(config, saveSucceeds = true) {
     const element = (id) => ({
         style: {},
         value: '',
+        get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
         addEventListener: (event, handler) => events.set(`${id}:${event}`, handler),
     });
     const controls = [
@@ -22,6 +23,13 @@ async function form(config, saveSucceeds = true) {
             ...element(name), name, type: 'number', dataset: { facePercent: '' }, validity: { valid: true },
         })),
     ];
+    const thresholdNames = ['Clothes_confirmation_frames', 'Clothes_helmet_min_confidence', 'Clothes_vest_min_confidence'];
+    for (const name of thresholdNames) {
+        const control = element(name);
+        control.name = name;
+        control.type = 'number';
+        controls.push(control);
+    }
     controls[0].addEventListener = element('detection').addEventListener;
     const ids = { clothesGateMode: controls[1] };
     const schedule = { ...element('schedule'), name: 'Schedule.mode', value: 'schedule' };
@@ -112,4 +120,20 @@ test('face widths display one decimal and save the full numeric precision', asyn
     assert.equal(page.posts[0].outCamera.min_face_percent, 16);
     assert.equal(page.posts[0].max_face_percent, 36);
     assert.equal(page.posts[0].min_face_percent, undefined);
+});
+
+test('PPE thresholds load and post three independent numeric values', async () => {
+    const page = await form({
+        Clothes_confirmation_frames: 3, Clothes_helmet_min_confidence: 0.50, Clothes_vest_min_confidence: 0.25,
+    });
+    const [frames, helmet, vest] = page.controls.slice(-3);
+    assert.deepEqual([frames.value, helmet.value, vest.value], [3, 0.50, 0.25]);
+    frames.value = '1e1';
+    helmet.value = '0.45';
+    vest.value = '0.28';
+    await page.submit();
+    assert.equal(page.posts[0].Clothes_confirmation_frames, 10);
+    assert.equal(page.posts[0].Clothes_helmet_min_confidence, 0.45);
+    assert.equal(page.posts[0].Clothes_vest_min_confidence, 0.28);
+    assert.equal(page.restarts, 1);
 });

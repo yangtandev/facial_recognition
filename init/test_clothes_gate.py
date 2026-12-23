@@ -19,14 +19,17 @@ from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import QApplication
 
 import init.function as functions
-from init.ppe import (HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, PPE_INPUT_SIZE, camera_checks_clothes,
+from init.ppe import (PPE_INPUT_SIZE, camera_checks_clothes,
                       camera_requires_clothes, camera_shows_clothes_icons, clothes_gate_mode,
                       clothes_device_args, clothes_person_class, clothes_requires_vest, clothes_target_continues,
                       detect_person_ppe, dual_entry_clothes_enabled, face_matches_clothes_target, recognition_roi_bounds,
                       required_clothes_classes)
 from init.ppe_trace_summary import summarize
 from ota.core import migrate_config
-from setting.build_config import default_config, face_width_limits, merge_config, recognition_filters, update_config_file
+from setting.build_config import (
+    HELMET_MIN_CONFIDENCE, PPE_CONFIRMATION_FRAMES, clothes_thresholds, default_config, face_width_limits,
+    merge_config, recognition_filters, update_config_file,
+)
 from ui.config_window import ConfigWindow
 from ui.user_show import MainWindow
 from web_ui import app as web
@@ -309,8 +312,10 @@ class ClothesModelTest(unittest.TestCase):
         self.assertTrue(np.all(crop[:, 175:195] == 255))
 
     def run_detector_frames(self, frames, *, trace_lines=None, repeat_frame_at=(), mode="helmet_and_vest",
-                            camera=0, disconnect=False, trace_from_config=False):
+                            camera=0, disconnect=False, trace_from_config=False, confirmation_frames=None):
         config = dict(DUAL_ENTRY, Clothes_gate_mode=mode, Clothes_gate_hold_seconds=5, min_face_percent=25)
+        if confirmation_frames is not None:
+            config["Clothes_confirmation_frames"] = confirmation_frames
         if trace_from_config:
             config["PPE_trace"] = True
         frame = np.zeros((400, 400, 3), dtype=np.uint8)
@@ -374,7 +379,7 @@ class ClothesModelTest(unittest.TestCase):
         loop = method("init/model.py", "Detector", "face_detector", {
             "time": functions.time, "cv2": cv2, "tensor_test_img": [None], "CONFIG": config,
             "LOGGER": logger, "POTENTIAL_MISS_RATIO": .8, "datetime": datetime,
-            "PPE_CONFIRMATION_FRAMES": PPE_CONFIRMATION_FRAMES,
+            "clothes_thresholds": clothes_thresholds,
             "os": SimpleNamespace(environ={"PPE_TRACE": "1"} if trace_lines is not None and not trace_from_config else {}),
             "json": json, "clothes_gate_mode": clothes_gate_mode,
             "clothes_target_continues": clothes_target_continues, "clothes_requires_vest": clothes_requires_vest,
@@ -471,6 +476,21 @@ class ClothesModelTest(unittest.TestCase):
         observed, packet = self.run_detector_frames(frames)
         self.assertEqual(([True, False, True], True), observed[-1])
         self.assertIsNotNone(packet[5]["clothes_gate_token"])
+
+    def test_configured_streak_applies_to_each_item_on_either_camera(self):
+        close = [[100, 100, 210, 210]]
+        person = (80, 70, 240, 380)
+        helmet = (close, person, [False, False, True], {})
+        both = (close, person, [True, False, True], {})
+        for camera in (0, 1):
+            for count in (1, 2, 4):
+                with self.subTest(camera=camera, count=count):
+                    observations, packet = self.run_detector_frames(
+                        [helmet] * count + [both] * count, camera=camera, confirmation_frames=count)
+                    self.assertEqual(([False, False, True], False), observations[count - 1])
+                    self.assertTrue(all(not passed for _, passed in observations[:-1]))
+                    self.assertEqual(([True, False, True], True), observations[-1])
+                    self.assertIsNotNone(packet[5]["clothes_gate_token"])
 
     def test_ppe_before_any_face_then_enter_only_with_the_same_target(self):
         close = [[100, 100, 210, 210]]
@@ -599,6 +619,40 @@ class ClothesModelTest(unittest.TestCase):
                 self.assertEqual([(1440, 1280, 3), (1440, 2560, 3)],
                                  [call.kwargs["source"].shape for call in model.call_args_list])
                 self.assertEqual(["cpu", "cpu"], [call.kwargs["device"] for call in model.call_args_list])
+
+    def test_custom_confidence_thresholds_preserve_absence_and_vest_recheck(self):
+        frame = np.zeros((400, 400, 3), dtype=np.uint8)
+        person = (3, .75, (30, 50, 150, 360))
+        helmet = (0, .47, (60, 45, 120, 110))
+        vest = (4, .22, (45, 153, 135, 260))
+        cases = (
+            (.50, .25, [], True, [False, False, False], .25),
+            (.45, .25, [], True, [False, False, True], .25),
+            (.45, .20, [], True, [True, False, True], .20),
+            (.45, .20, [], False, [False, False, True], .20),
+            (.45, .20, [(1, .49, helmet[2])], True, [True, False, True], .20),
+            (.45, .20, [(1, .52, helmet[2])], True, [True, False, False], .20),
+        )
+        for helmet_min, vest_min, extra, corroborated, expected, model_min in cases:
+            with self.subTest(helmet_min=helmet_min, vest_min=vest_min, extra=extra, corroborated=corroborated):
+                def predict(*, source, conf, **options):
+                    if source.shape[1] == frame.shape[1]:
+                        boxes = [person, vest] if corroborated else [person]
+                        offset = 100
+                    else:
+                        boxes = [person, helmet, vest, *extra]
+                        offset = 0
+                    return [SimpleNamespace(boxes=[SimpleNamespace(cls=cls, conf=[score], xyxy=np.array([
+                        (x1 + offset, y1, x2 + offset, y2)
+                    ])) for cls, score, (x1, y1, x2, y2) in boxes if score >= conf])]
+
+                model = Mock(names={0: "helmet", 1: "no-helmet", 3: "person", 4: "vest"}, side_effect=predict)
+                config = {"Clothes_helmet_min_confidence": helmet_min, "Clothes_vest_min_confidence": vest_min}
+                _, observed, details = detect_person_ppe(model, frame, config, min_face=50)
+                self.assertEqual(expected, observed)
+                self.assertEqual([model_min] * model.call_count, [call.kwargs["conf"] for call in model.call_args_list])
+                if vest_min == .20:
+                    self.assertEqual(corroborated, details["vest_recheck"]["accepted"])
 
     def test_long_distance_helmet_can_be_found_without_full_frame_mesh(self):
         detect = method("init/model.py", "Detector", "clothes_detector", {
@@ -1024,11 +1078,51 @@ class ClothesSettingsTest(unittest.TestCase):
         manifest = json.loads((ROOT / "ota/deploy.json").read_text())
         self.assertEqual(default_config, manifest["defaults"])
         site = {"Clothes_gate_mode": "helmet_only", "Clothes_model": "site.pt",
-                "Clothes_device": "cpu", "Clothes_model_helmet_class": 3, "Clothes_model_vest_class": 7}
+                "Clothes_device": "cpu", "Clothes_model_helmet_class": 3, "Clothes_model_vest_class": 7,
+                "Clothes_confirmation_frames": 2, "Clothes_helmet_min_confidence": .55, "Clothes_vest_min_confidence": .30}
         for result in (merge_config(default_config, site), migrate_config(manifest["defaults"], site, [])):
             for key, value in site.items():
                 self.assertEqual(value, result[key])
         self.assertEqual("helmet_and_vest", migrate_config(default_config, {}, [])["Clothes_gate_mode"])
+
+    def test_ppe_thresholds_roundtrip_between_desktop_and_web_with_validation(self):
+        defaults = clothes_thresholds({})
+        custom = {"Clothes_confirmation_frames": 2, "Clothes_helmet_min_confidence": .45,
+                  "Clothes_vest_min_confidence": .30}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({key: value for key, value in default_config.items() if key not in defaults}))
+            with patch("ui.config_window.CONFIG_PATH", str(path)), patch.object(web, "CONFIG_PATH", str(path)):
+                client = web.app.test_client()
+                with client.session_transaction() as session:
+                    session["logged_in"] = True
+                page = client.get("/").data
+                loaded = client.get("/api/config").json
+                for key, value in defaults.items():
+                    self.assertIn(f'name="{key}"'.encode(), page)
+                    self.assertEqual(value, loaded[key])
+                self.assertTrue(client.post("/api/config", json=custom).json["success"])
+                before = path.read_bytes()
+                for key, invalid in (("Clothes_confirmation_frames", (None, True, 0, 2.5, 11, "2")),
+                                     ("Clothes_helmet_min_confidence", (False, 0, .345, 1.01)),
+                                     ("Clothes_vest_min_confidence", (None, -.2, 1.01, float("nan")))):
+                    for value in invalid:
+                        with self.subTest(key=key, value=value):
+                            self.assertEqual(400, client.post("/api/config", json={key: value}).status_code)
+                self.assertEqual(before, path.read_bytes())
+                window = ConfigWindow()
+                try:
+                    for key, value in custom.items():
+                        self.assertEqual(value, window.clothes_threshold_inputs[key].value())
+                    window.clothes_threshold_inputs["Clothes_confirmation_frames"].setValue(4)
+                    with patch.object(window, "restart_system") as restart:
+                        window.save_config()
+                    restart.assert_called_once()
+                    loaded = client.get("/api/config").json
+                    self.assertEqual({**custom, "Clothes_confirmation_frames": 4},
+                                     {key: loaded[key] for key in custom})
+                finally:
+                    window.close()
 
     def test_web_roundtrip_and_invalid_mode_rejected_without_write(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(web, "CONFIG_PATH", str(Path(directory)/"config.json")):

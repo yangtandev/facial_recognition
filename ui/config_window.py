@@ -17,7 +17,9 @@ from ui import styles
 from ui.window_title import LargeTitleBar
 from ota.core import save_config
 from init.ppe import clothes_gate_mode
-from setting.build_config import RECOGNITION_FILTERS, face_width_percentages, recognition_filters
+from setting.build_config import (
+    CLOTHES_THRESHOLD_FIELDS, RECOGNITION_FILTERS, clothes_thresholds, face_width_percentages, recognition_filters,
+)
 
 # 設定檔路徑
 CONFIG_PATH = os.path.join(os.path.dirname(
@@ -335,6 +337,18 @@ class ConfigWindow(QWidget):
 
         form_feat.addRow(self.chk_clothes)
         form_feat.addRow("服裝通過條件：", self.clothes_gate_mode)
+        self.clothes_threshold_inputs = {}
+        for key, (label, _, minimum, maximum, step) in CLOTHES_THRESHOLD_FIELDS.items():
+            if step == 1:
+                field = QSpinBox()
+                field.setSuffix(" 幀")
+            else:
+                field = QDoubleSpinBox()
+                field.setDecimals(2)
+            field.setRange(minimum, maximum)
+            field.setSingleStep(step)
+            form_feat.addRow(label, field)
+            self.clothes_threshold_inputs[key] = field
         form_feat.addRow(self.chk_clothes_show)
         form_feat.addRow(self.chk_long_distance)
         form_feat.addRow("服裝通過有效時間 (秒):", self.clothes_gate_hold_seconds)
@@ -563,6 +577,8 @@ class ConfigWindow(QWidget):
             self.clothes_gate_mode.setCurrentIndex(
                 self.clothes_gate_mode.findData(clothes_gate_mode(cfg)))
             self.clothes_gate_mode.setEnabled(self.chk_clothes.isChecked())
+            for key, value in clothes_thresholds(cfg).items():
+                self.clothes_threshold_inputs[key].setValue(value)
             self.chk_clothes_show.setChecked(cfg.get("Clothes_show", False))
             self.chk_long_distance.setChecked(cfg.get("Long_distance_mode", False))
             self.clothes_gate_hold_seconds.setValue(
@@ -660,6 +676,7 @@ class ConfigWindow(QWidget):
 
             cfg["Clothes_detection"] = self.chk_clothes.isChecked()
             cfg["Clothes_gate_mode"] = self.clothes_gate_mode.currentData()
+            cfg.update({key: field.value() for key, field in self.clothes_threshold_inputs.items()})
             cfg["Clothes_show"] = self.chk_clothes_show.isChecked()
             cfg["Long_distance_mode"] = self.chk_long_distance.isChecked()
             cfg["Clothes_gate_hold_seconds"] = self.clothes_gate_hold_seconds.value()
