@@ -341,7 +341,6 @@ class ConfigWindow(QWidget):
         for key, (label, _, minimum, maximum, step) in CLOTHES_THRESHOLD_FIELDS.items():
             if step == 1:
                 field = QSpinBox()
-                field.setSuffix(" 幀")
             else:
                 field = QDoubleSpinBox()
                 field.setDecimals(2)

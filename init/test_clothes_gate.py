@@ -312,8 +312,9 @@ class ClothesModelTest(unittest.TestCase):
         self.assertTrue(np.all(crop[:, 175:195] == 255))
 
     def run_detector_frames(self, frames, *, trace_lines=None, repeat_frame_at=(), mode="helmet_and_vest",
-                            camera=0, disconnect=False, trace_from_config=False, confirmation_frames=None):
-        config = dict(DUAL_ENTRY, Clothes_gate_mode=mode, Clothes_gate_hold_seconds=5, min_face_percent=25)
+                            camera=0, disconnect=False, trace_from_config=False, confirmation_frames=None,
+                            hold_seconds=5):
+        config = dict(DUAL_ENTRY, Clothes_gate_mode=mode, Clothes_gate_hold_seconds=hold_seconds, min_face_percent=25)
         if confirmation_frames is not None:
             config["Clothes_confirmation_frames"] = confirmation_frames
         if trace_from_config:
@@ -387,7 +388,7 @@ class ClothesModelTest(unittest.TestCase):
             "face_matches_clothes_target": face_matches_clothes_target,
             "camera_requires_clothes": camera_requires_clothes})
         with patch.object(functions, "CONFIG", config), patch.object(
-                functions.time, "time", side_effect=iter(100 + i / 10 for i in range(100))), patch.object(
+                functions.time, "time", side_effect=iter(100 + i / 10 for i in range(1000))), patch.object(
                 functions.time, "sleep", side_effect=sleep):
             try:
                 loop(detector)
@@ -401,7 +402,8 @@ class ClothesModelTest(unittest.TestCase):
 
     def test_second_camera_produces_own_pass_and_clears_it_on_disconnect(self):
         sample = ([[140, 100, 260, 220]], [115, 60, 285, 360], [True, False, True], {})
-        frames = [sample] * PPE_CONFIRMATION_FRAMES
+        self.assertEqual(1, PPE_CONFIRMATION_FRAMES)
+        frames = [sample]
         trace = []
         observations, packet = self.run_detector_frames(frames, camera=1, trace_lines=trace, trace_from_config=True)
         self.assertTrue(observations[-1][1])
@@ -442,7 +444,8 @@ class ClothesModelTest(unittest.TestCase):
         other = ([[230, 100, 320, 210]], (225, 80, 345, 390), [True, False, True], {})
         frames = [hit, hit, incomplete, hit, hit, other, other, other]
         trace_lines = []
-        observations, _ = self.run_detector_frames(frames, trace_lines=trace_lines, repeat_frame_at={0})
+        observations, _ = self.run_detector_frames(frames, trace_lines=trace_lines, repeat_frame_at={0},
+                                                    confirmation_frames=3)
         self.assertEqual([False] * 7 + [True], [ok for _, ok in observations])
         self.assertEqual(len(frames) - 1, len(trace_lines))
         self.assertEqual([True, False, True], json.loads(trace_lines[-1].split("] ", 1)[1])["confirmed"])
@@ -461,7 +464,7 @@ class ClothesModelTest(unittest.TestCase):
         person = (80, 70, 240, 380)
         observations, packet = self.run_detector_frames([
             (close, person, [False, False, True], {}), (close, person, [True, False, False], {})])
-        self.assertEqual([([False] * 3, False)] * 2, observations)
+        self.assertEqual([([False, False, True], False), ([True, False, False], False)], observations)
         self.assertIsNone(packet)
 
     def test_detector_confirms_each_item_independently_then_allows_face_matching(self):
@@ -470,10 +473,10 @@ class ClothesModelTest(unittest.TestCase):
         helmet = (close, person, [False, False, True], {})
         both = (close, person, [True, False, True], {})
         frames = [helmet] * 3 + [both] * 3
-        observed, packet = self.run_detector_frames(frames[:-1])
+        observed, packet = self.run_detector_frames(frames[:-1], confirmation_frames=3)
         self.assertEqual([([False] * 3, False)] * 2 + [([False, False, True], False)] * 3, observed)
         self.assertIsNone(packet)
-        observed, packet = self.run_detector_frames(frames)
+        observed, packet = self.run_detector_frames(frames, confirmation_frames=3)
         self.assertEqual(([True, False, True], True), observed[-1])
         self.assertIsNotNone(packet[5]["clothes_gate_token"])
 
@@ -497,26 +500,51 @@ class ClothesModelTest(unittest.TestCase):
         person = (80, 70, 240, 380)
         passed = ([], (105, 100, 215, 330), [True, False, True], {})
         confirmed = [passed] * 3
-        observed, packet = self.run_detector_frames(confirmed)
+        observed, packet = self.run_detector_frames(confirmed, confirmation_frames=3)
         self.assertEqual([False, False, True], [ok for _, ok in observed])
         self.assertIsNone(packet)
-        observed, packet = self.run_detector_frames(confirmed + [(close, person, [False] * 3, {})])
+        observed, packet = self.run_detector_frames(confirmed + [(close, person, [False] * 3, {})],
+                                                    confirmation_frames=3)
         self.assertEqual([False, False, True, True], [ok for _, ok in observed])
         self.assertIsNotNone(packet[5]["clothes_gate_token"])
         outside = [[-10, 120, 90, 230]]
-        observed, packet = self.run_detector_frames(confirmed + [(outside + close, person, [False] * 3, {})])
+        observed, packet = self.run_detector_frames(confirmed + [(outside + close, person, [False] * 3, {})],
+                                                    confirmation_frames=3)
         self.assertEqual([False, False, True, True], [ok for _, ok in observed])
         self.assertEqual(close[0], packet[2])
         for next_frame in ((close, person, [True, False, False], {"absence": {"helmet": .8}}),
                            (close, person, [False, False, True], {"contradictions": ["vest"]}),
-                           (close, person, [False] * 3, {"too_far": True}),
                            (close, (235, 70, 365, 380), [True, False, True], {}),
                            ([[220, 120, 340, 230]], person, [True, False, True], {}),
                            (close + [[235, 120, 345, 230]], person, [True, False, True], {}),
+                           (close + [[235, 120, 345, 230]], person, [False] * 3, {"too_far": True}),
                            ([], None, [False] * 3, {})):
-            observed, packet = self.run_detector_frames(confirmed + [next_frame])
+            observed, packet = self.run_detector_frames(confirmed + [next_frame], confirmation_frames=3)
             self.assertEqual([False, False, True, False], [ok for _, ok in observed])
             self.assertIsNone(packet)
+
+    def test_same_person_retreat_keeps_pass_until_original_expiry(self):
+        close = [[100, 100, 210, 210]]
+        person = (80, 70, 240, 380)
+        passed = (close, person, [True, False, True], {})
+        retreat = ([[135, 125, 195, 190]], (110, 115, 210, 305), [False] * 3, {"too_far": True})
+        return_without_new_hit = (close, person, [False] * 3, {})
+        for camera in (0, 1):
+            with self.subTest(camera=camera):
+                observations, packet = self.run_detector_frames([passed, retreat], camera=camera, hold_seconds=3)
+                self.assertEqual(([True, False, True], True), observations[-1])
+                self.assertIsNone(packet)
+
+                _, packet = self.run_detector_frames([passed, retreat, return_without_new_hit],
+                                                      camera=camera, hold_seconds=3)
+                self.assertIsNotNone(packet[5]["clothes_gate_token"])
+
+                trace = []
+                _, packet = self.run_detector_frames([passed] + [retreat] * 20 + [return_without_new_hit],
+                                                      camera=camera, hold_seconds=3, trace_lines=trace)
+                self.assertIsNone(packet)
+                self.assertTrue(json.loads(trace[1].split("] ", 1)[1])["gate_valid"])
+                self.assertFalse(json.loads(trace[-2].split("] ", 1)[1])["gate_valid"])
 
     def test_both_modes_use_only_central_crop_and_zoom_can_retry_at_higher_resolution(self):
         frame = np.zeros((400, 400, 3), dtype=np.uint8)
@@ -1114,6 +1142,7 @@ class ClothesSettingsTest(unittest.TestCase):
                 try:
                     for key, value in custom.items():
                         self.assertEqual(value, window.clothes_threshold_inputs[key].value())
+                    self.assertEqual("2", window.clothes_threshold_inputs["Clothes_confirmation_frames"].text())
                     window.clothes_threshold_inputs["Clothes_confirmation_frames"].setValue(4)
                     with patch.object(window, "restart_system") as restart:
                         window.save_config()

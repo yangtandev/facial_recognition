@@ -278,33 +278,32 @@ class Detector:
                             same_target = (previous_ppe_mode == ppe_mode
                                            and clothes_target_continues(previous_ppe_box, ppe_box))
                             ppe_too_far = current_clothes_details.get("too_far", False)
-                            if not same_target or ppe_too_far:
+                            face_for_ppe = distance_face_box or box
+                            face_conflicts = ppe_box is not None and boxes is not None and (
+                                len(boxes) > 1 or (face_for_ppe is not None and
+                                                   not face_matches_clothes_target(face_for_ppe, ppe_box)))
+                            if not same_target or face_conflicts:
                                 self.clothes_gate.reset()
+                            # Distance breaks the streak without expiring a pass for the tracked person.
+                            if not same_target or face_conflicts or ppe_too_far:
                                 clothes_hits = [0, 0, 0]
                             previous_ppe_box = ppe_box
                             previous_ppe_mode = ppe_mode
-                            if ppe_box is not None and not ppe_too_far:
-                                face_conflicts = boxes is not None and (
-                                    len(boxes) > 1 or (
-                                        box is not None and not face_matches_clothes_target(box, ppe_box)))
-                                if face_conflicts:
-                                    self.clothes_gate.reset()
-                                    clothes_hits = [0, 0, 0]
-                                else:
-                                    absence = current_clothes_details.get("absence", {})
-                                    missing_helmet = absence.get("helmet", 0) > 0 and not observed_clothes[2]
-                                    missing_vest = (clothes_requires_vest(CONFIG)
-                                                    and not observed_clothes[0]
-                                                    and (absence.get("vest", 0) > 0 or
-                                                         "vest" in current_clothes_details.get("contradictions", ())))
-                                    clothes_hits = [
-                                        min(hits + 1, confirmation_frames) if detected else 0
-                                        for hits, detected in zip(clothes_hits, observed_clothes)
-                                    ]
-                                    confirmed_clothes = [hits == confirmation_frames for hits in clothes_hits]
-                                    self.clothes_gate.observe(
-                                        confirmed_clothes, stream=stream, retain=same_target,
-                                        missing_helmet=missing_helmet, missing_vest=missing_vest)
+                            if ppe_box is not None and not (ppe_too_far or face_conflicts):
+                                absence = current_clothes_details.get("absence", {})
+                                missing_helmet = absence.get("helmet", 0) > 0 and not observed_clothes[2]
+                                missing_vest = (clothes_requires_vest(CONFIG)
+                                                and not observed_clothes[0]
+                                                and (absence.get("vest", 0) > 0 or
+                                                     "vest" in current_clothes_details.get("contradictions", ())))
+                                clothes_hits = [
+                                    min(hits + 1, confirmation_frames) if detected else 0
+                                    for hits, detected in zip(clothes_hits, observed_clothes)
+                                ]
+                                confirmed_clothes = [hits == confirmation_frames for hits in clothes_hits]
+                                self.clothes_gate.observe(
+                                    confirmed_clothes, stream=stream, retain=same_target,
+                                    missing_helmet=missing_helmet, missing_vest=missing_vest)
 
                     gate_token = self.clothes_gate.current_token() if clothes_active else None
                     if self.do_clothes:

@@ -62,7 +62,7 @@
     },
     "Clothes_detection": false,
     "Clothes_gate_mode": "helmet_and_vest",
-    "Clothes_confirmation_frames": 3,
+    "Clothes_confirmation_frames": 1,
     "Clothes_helmet_min_confidence": 0.5,
     "Clothes_vest_min_confidence": 0.25,
     "hazard_notice_enabled": false,
