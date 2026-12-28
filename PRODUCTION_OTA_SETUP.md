@@ -101,6 +101,8 @@ bash install.sh
 
 若先前安裝中斷且腳本提示 venv 不相容，先將專案內的 `venv` 改名備份，再重跑 `bash install.sh`。
 
+若 pip 從 `files.pythonhosted.org` 下載時出現 `Read timed out`，可在原目錄執行 `PIP_TIMEOUT=120 bash install.sh`，沿用現有 venv 和已完成下載的快取。新版安裝腳本預設等待 120 秒，也可用 `PIP_TIMEOUT` 覆寫。
+
 1. 正式機選 `production`，現場測試機選 `test`。填入 [OTA 與 SMTP 資料](#ota-settings)，並確認收到測試信。
 2. 填入該台的照片來源、API 專案名稱（例如 `demosite`）、location ID 與 IN／OUT RTSP。安裝程式會組成 `https://<專案名稱>.api.ginibio.com/api/v1`。
 3. 確認辨識服務、畫面及實際進出正常，再依下節接入 OTA。桌面連線失敗時，參考 [Qt 排錯](README.md#qt-display)。

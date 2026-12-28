@@ -149,7 +149,7 @@ echo "▶ [2/6] 建立 Python 虛擬環境 (venv)..."
 if [ ! -d "venv" ]; then
     "$PYTHON_CMD" -m venv venv
 fi
-"$APP_PYTHON" -m pip install -r requirements.txt
+PIP_TIMEOUT="${PIP_TIMEOUT:-${PIP_DEFAULT_TIMEOUT:-120}}" "$APP_PYTHON" -m pip install -r requirements.txt
 
 # --- 6. SSH 金鑰設定 ---
 echo "▶ [3/6] SSH 金鑰設定..."
