@@ -35,8 +35,28 @@ if [ "${1:-}" != "--ota-config-only" ] && { [ -e config.json ] || [ -L config.js
     echo "已有 config.json；修改設定請用 --ota-config-only，首次接入／維護 OTA 請用 --ota-setup。"
     exit 1
 fi
+
+PYTHON_CMD=python3
+if [ "${1:-}" != "--ota-config-only" ]; then
+    PYTHON_CMD=python3.12
+    ARCHITECTURE=$(uname -m)
+    if [ "$ARCHITECTURE" != x86_64 ]; then
+        echo "全新安裝需要 Linux x86_64；目前架構為 $ARCHITECTURE。"
+        exit 1
+    fi
+    if ! "$PYTHON_CMD" -c 'import sys, venv, ensurepip; raise SystemExit(sys.version_info[:2] != (3, 12))' 2>/dev/null; then
+        echo "全新安裝需要 Python 3.12 與相符的 venv 套件。Ubuntu 24.04 請先安裝 python3.12-venv。"
+        exit 1
+    fi
+    APP_PYTHON="$PROJECT_DIR/venv/bin/python"
+    if { [ -e venv ] || [ -L venv ]; } &&
+        ! "$APP_PYTHON" -c 'import pip, sys; raise SystemExit(sys.version_info[:2] != (3, 12) or sys.prefix == sys.base_prefix)' 2>/dev/null; then
+        echo "現有 venv 無法使用或不是 Python 3.12。請先將它移至備份位置，再重跑安裝。"
+        exit 1
+    fi
+fi
 echo "▶ 設定主機角色與 OTA／SMTP（開發機可略過 SMTP）..."
-python3 -m ota.configure --project "$PROJECT_DIR"
+"$PYTHON_CMD" -m ota.configure --project "$PROJECT_DIR"
 if [ "${1:-}" = "--ota-config-only" ]; then
     echo "▶ 設定完成；新版 agent 將自動讀取設定。首次接入請執行 bash install.sh --ota-setup。"
     exit 0
@@ -76,8 +96,15 @@ OUT_CAMERA=${INPUT_OUT_CAMERA:-"rtsp://127.0.0.1/out"}
 read -p "請輸入遠端媒體路徑 (face_data_dir) [預設: /home/ubuntu/pvms-api/media]: " INPUT_FACE_DATA_DIR
 FACE_DATA_DIR=${INPUT_FACE_DATA_DIR:-"/home/ubuntu/pvms-api/media"}
 
-read -p "請輸入 API 網址 (API_url) [預設: https://demosite.api.ginibio.com/api/v1]: " INPUT_API_URL
-API_URL=${INPUT_API_URL:-"https://demosite.api.ginibio.com/api/v1"}
+while true; do
+    read -r -p "請輸入 API 專案名稱 [預設: demosite]: " INPUT_API_PROJECT
+    API_PROJECT=${INPUT_API_PROJECT:-demosite}
+    if [[ "$API_PROJECT" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
+        break
+    fi
+    echo "請只輸入專案名稱，例如 demosite；可使用英文字母、數字和中間的連字號。"
+done
+API_URL="https://${API_PROJECT}.api.ginibio.com/api/v1"
 
 read -p "請輸入部署位置 ID (location_ID) [預設: 1]: " INPUT_LOCATION_ID
 LOCATION_ID=${INPUT_LOCATION_ID:-1}
@@ -103,21 +130,10 @@ read -p "請按 Enter 鍵繼續安裝，或按 Ctrl+C 取消..."
 # --- 4. 安裝系統依賴套件 ---
 echo "▶ [1/6] 安裝基礎與系統依賴套件 (apt-get)..."
 sudo apt-get update
-sudo apt-get install -y build-essential curl wget git git-lfs software-properties-common \
-    sshpass python3 python3-pip python3-venv \
+sudo apt-get install -y build-essential curl wget git git-lfs sshpass \
     ffmpeg mosquitto mosquitto-clients \
     libxcb-xinerama0 libxcb-xfixes0 libxcb-shape0 libxkbcommon-x11-0 \
     libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0
-
-# 檢查系統預設 Python3 是否滿足 >= 3.10 (針對 Ubuntu 20.04 等舊系統的防護)
-PYTHON_CMD="python3"
-if ! python3 -c 'import sys; exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-    echo "▶ 警告：系統預設 Python3 版本低於 3.10，將自動為其安裝 Python 3.10 (deadsnakes PPA)..."
-    sudo add-apt-repository ppa:deadsnakes/ppa -y
-    sudo apt-get update
-    sudo apt-get install -y python3.10 python3.10-venv python3.10-dev
-    PYTHON_CMD="python3.10"
-fi
 
 echo "▶ 啟動並設定 Mosquitto 服務..."
 sudo systemctl enable mosquitto
@@ -131,10 +147,9 @@ git lfs pull
 # --- 5. 建立 Python 虛擬環境與安裝相依套件 ---
 echo "▶ [2/6] 建立 Python 虛擬環境 (venv)..."
 if [ ! -d "venv" ]; then
-    $PYTHON_CMD -m venv venv
+    "$PYTHON_CMD" -m venv venv
 fi
-source venv/bin/activate
-pip install -r requirements.txt
+"$APP_PYTHON" -m pip install -r requirements.txt
 
 # --- 6. SSH 金鑰設定 ---
 echo "▶ [3/6] SSH 金鑰設定..."
@@ -156,7 +171,7 @@ sshpass -p "$SERVER_PASSWORD" ssh-copy-id -o StrictHostKeyChecking=no -i "${SSH_
 # --- 7. 更新 config 設定檔 ---
 echo "▶ [4/6] 產生 config.json..."
 # 使用 Python 內嵌腳本完美修改 config 設定
-python - <<EOF
+"$APP_PYTHON" - <<EOF
 import json
 import os
 import sys

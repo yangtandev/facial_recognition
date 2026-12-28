@@ -93,7 +93,7 @@ journalctl --user -u facial_recognition.service -n 100 --no-pager
 python3.12 -c 'import sys, venv, ensurepip; print(sys.version)'
 ```
 
-現場既有主機依 [OTA 接入](PRODUCTION_OTA_SETUP.md#ota-enrollment) 使用已安裝的 Python 3.12。全新正式機的安裝腳本使用系統 `python3`，請依 [全新主機流程](PRODUCTION_OTA_SETUP.md#fresh-install) 準備環境。
+現場既有主機依 [OTA 接入](PRODUCTION_OTA_SETUP.md#ota-enrollment) 使用已安裝的 Python 3.12。全新正式機的安裝腳本明確使用 `python3.12`，請依 [全新主機流程](PRODUCTION_OTA_SETUP.md#fresh-install) 準備環境。
 
 <a id="qt-display"></a>
 

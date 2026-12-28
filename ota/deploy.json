@@ -356,11 +356,11 @@
       "sha256": "d12cb1837cffaac087ad6b44399d5e22b78c729de3cdae4629e252067b705e2b"
     },
     {
-      "filename": "mediapipe-0.10.14-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "filename": "mediapipe-0.10.15-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
       "name": "mediapipe",
-      "version": "0.10.14",
-      "size": 35665742,
-      "sha256": "9b1e72d754cd9e1b4b88d80ec9ead2f1cbe8424b7f883d3bda53341b982a9f8b"
+      "version": "0.10.15",
+      "size": 35860252,
+      "sha256": "c7fee5088df68f2f3ab44f688e059ef85859669f8307207cbe19337a7c35b8b9"
     },
     {
       "filename": "ml_dtypes-0.5.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
@@ -681,5 +681,5 @@
       "sha256": "6392e50c78460ba618e5b21f08a71f59c99ce99cdc6cf6e3dd7e6ccca8754fab"
     }
   ],
-  "requirements_sha256": "fd8b16ae832972c894d7f17216f5025db769f0848457dd5cf3a46ea6504662d4"
+  "requirements_sha256": "2c882d0c4a4ee998862a1c272a6733a3fd91a5289e10618a93e0cb461fb71c73"
 }

@@ -31,7 +31,7 @@
 正向結果，會否決該結果。中央區域有多個人，或目標與旁人重疊時，會清除通過資格。
 這是矛盾結果防護，仍須以現場未著裝與正確著裝影像驗證，不能保證模型完全不誤判。
 
-下列指令採用預設路徑。自訂部署請換成該台實際的共享專案與 OTA 狀態目錄。依所選流程在同一個終端操作，先設定路徑與固定的初裝來源。
+下列指令採用預設路徑。自訂部署請換成該台實際的共享專案與 OTA 狀態目錄。依所選流程在同一個終端操作，先設定路徑與固定的 OTA 工具來源。
 
 ```bash
 FACIAL_PROJECT="$HOME/facial_recognition"
@@ -45,18 +45,21 @@ FACIAL_BOOTSTRAP_COMMIT=736968aeb453298f443724d8dfe684c4170b62a5
 
 ## 全新主機
 
-本流程適用於沒有專案、設定及辨識服務的 Ubuntu 24.04 桌面主機。安裝腳本會使用系統 `python3` 建立 venv，先確認它是 Python 3.12。
+本流程適用於沒有專案、設定及辨識服務的 Ubuntu 24.04 桌面主機。安裝腳本使用 `python3.12` 建立 venv。請填入包含 `mediapipe==0.10.15` 修正、已核准的安裝 tag 及完整 commit。舊的 `v1.5.2` 工具來源鎖定了目前無法從 PyPI 安裝的 MediaPipe 版本。
 
 ```bash
+FACIAL_INSTALL_TAG='核准的安裝 tag'
+FACIAL_INSTALL_COMMIT='該 tag 的完整 commit'
+
 sudo apt update &&
 sudo apt install -y git git-lfs python3.12-venv pciutils &&
-python3 -c 'import sys, venv, ensurepip; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
+python3.12 -c 'import sys, venv, ensurepip; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
 test "$(uname -m)" = x86_64 &&
 test ! -e "$FACIAL_PROJECT" &&
 test ! -L "$FACIAL_PROJECT" &&
-git clone --branch "$FACIAL_BOOTSTRAP_TAG" --single-branch "$FACIAL_REPO" "$FACIAL_PROJECT" &&
+git clone --branch "$FACIAL_INSTALL_TAG" --single-branch "$FACIAL_REPO" "$FACIAL_PROJECT" &&
 cd "$FACIAL_PROJECT" &&
-test "$(git rev-parse HEAD)" = "$FACIAL_BOOTSTRAP_COMMIT" &&
+test "$(git rev-parse HEAD)" = "$FACIAL_INSTALL_COMMIT" &&
 bash install.sh --preflight
 ```
 
@@ -66,12 +69,13 @@ bash install.sh --preflight
 cd "$FACIAL_PROJECT" &&
 test ! -e config.json &&
 test ! -L config.json &&
-bash install.sh &&
-venv/bin/python -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))'
+bash install.sh
 ```
 
+若先前安裝中斷且腳本提示 venv 不相容，先將專案內的 `venv` 改名備份，再重跑 `bash install.sh`。
+
 1. 正式機選 `production`，現場測試機選 `test`。填入 [OTA 與 SMTP 資料](#ota-settings)，並確認收到測試信。
-2. 填入該台的照片來源、API、location ID 與 IN／OUT RTSP。以現場資料為準。
+2. 填入該台的照片來源、API 專案名稱（例如 `demosite`）、location ID 與 IN／OUT RTSP。安裝程式會組成 `https://<專案名稱>.api.ginibio.com/api/v1`。
 3. 確認辨識服務、畫面及實際進出正常，再依下節接入 OTA。桌面連線失敗時，參考 [Qt 排錯](README.md#qt-display)。
 
 <a id="ota-enrollment"></a>
