@@ -31,42 +31,69 @@
 正向結果，會否決該結果。中央區域有多個人，或目標與旁人重疊時，會清除通過資格。
 這是矛盾結果防護，仍須以現場未著裝與正確著裝影像驗證，不能保證模型完全不誤判。
 
-下列指令採用預設路徑。自訂部署請換成該台實際的共享專案與 OTA 狀態目錄。依所選流程在同一個終端操作，先設定路徑與固定的 OTA 工具來源。
+下列指令採用預設路徑。自訂部署請換成該台實際的共享專案與 OTA 狀態目錄。依所選流程在同一個 Bash 終端操作。先設定路徑和遠端 repo，後續會從遠端 Git tags 自動選最新正式版。
 
 ```bash
 FACIAL_PROJECT="$HOME/facial_recognition"
 FACIAL_STATE="$HOME/.local/share/facial-ota"
 FACIAL_REPO=https://github.com/yangtandev/facial_recognition.git
-FACIAL_BOOTSTRAP_TAG=v1.5.2
-FACIAL_BOOTSTRAP_COMMIT=736968aeb453298f443724d8dfe684c4170b62a5
+
+facial_latest_stable() {
+    local refs
+    refs=$(git ls-remote --tags --sort=-version:refname "$FACIAL_REPO") || return
+    awk '
+        {
+            ref = $2
+            sub(/\^\{\}$/, "", ref)
+            if (ref !~ /^refs\/tags\/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/) next
+            if (!chosen) chosen = ref
+            if (ref != chosen) next
+            if ($2 == ref) oid = $1
+            else peeled = $1
+        }
+        END {
+            if (!oid) {
+                print "遠端沒有正式 tag（vX.Y.Z）。" > "/dev/stderr"
+                exit 1
+            }
+            sub(/^refs\/tags\//, "", chosen)
+            print chosen, (peeled ? peeled : oid)
+        }
+    ' <<< "$refs"
+}
 ```
 
 <a id="fresh-install"></a>
 
 ## 全新主機
 
-本流程適用於沒有專案、設定及辨識服務的 Ubuntu 24.04 桌面主機。安裝腳本使用 `python3.12` 建立 venv。請填入包含 `mediapipe==0.10.15` 修正、已核准的安裝 tag 及完整 commit。舊的 `v1.5.2` 工具來源鎖定了目前無法從 PyPI 安裝的 MediaPipe 版本。
+本流程適用於沒有專案、設定及辨識服務的 Ubuntu 24.04 桌面主機。安裝腳本使用 `python3.12` 建立 venv。下列指令自動選最新的正式 tag（`vX.Y.Z`，跳過 RC），並顯示這次使用的 tag 和完整 commit。正式機須等包含 MediaPipe 安裝修正的正式版發布後再安裝。若要在測試機驗收 RC，請以核准的 RC tag 與完整 commit 取代自動選版步驟，並選 `test` 角色。
 
 ```bash
-FACIAL_INSTALL_TAG='核准的安裝 tag'
-FACIAL_INSTALL_COMMIT='該 tag 的完整 commit'
-
 sudo apt update &&
 sudo apt install -y git git-lfs python3.12-venv pciutils &&
 python3.12 -c 'import sys, venv, ensurepip; raise SystemExit(sys.version_info[:2] != (3, 12))' &&
 test "$(uname -m)" = x86_64 &&
 test ! -e "$FACIAL_PROJECT" &&
 test ! -L "$FACIAL_PROJECT" &&
-git clone --branch "$FACIAL_INSTALL_TAG" --single-branch "$FACIAL_REPO" "$FACIAL_PROJECT" &&
+FACIAL_INSTALL_RELEASE=$(facial_latest_stable) &&
+read -r FACIAL_INSTALL_TAG FACIAL_INSTALL_COMMIT <<< "$FACIAL_INSTALL_RELEASE" &&
+printf '初裝版本 %s (%s)\n' "$FACIAL_INSTALL_TAG" "$FACIAL_INSTALL_COMMIT" &&
+git -c advice.detachedHead=false clone --branch "$FACIAL_INSTALL_TAG" --single-branch "$FACIAL_REPO" "$FACIAL_PROJECT" &&
 cd "$FACIAL_PROJECT" &&
 test "$(git rev-parse HEAD)" = "$FACIAL_INSTALL_COMMIT" &&
+git switch --no-track -c facial-installed &&
 bash install.sh --preflight
 ```
+
+`facial-installed` 是由已核對的 commit 建立的本機分支。如果先前依 tag clone，`git branch` 顯示 `(no branch)` 是因為 Git 直接停在該 tag 的 commit。可在原 checkout 執行 `git switch -c facial-installed` 建立分支，版本仍是原本的 tag。
 
 盤點的 `config_exists` 應為 `false`。確認環境與磁碟空間後執行安裝：
 
 ```bash
 cd "$FACIAL_PROJECT" &&
+test -n "${FACIAL_INSTALL_COMMIT:-}" &&
+test "$(git rev-parse HEAD)" = "$FACIAL_INSTALL_COMMIT" &&
 test ! -e config.json &&
 test ! -L config.json &&
 bash install.sh
@@ -132,9 +159,12 @@ install -m 600 "$FACIAL_PROJECT/config.json" "$FACIAL_BACKUP/config.json" &&
 printf '設定備份：%s\n' "$FACIAL_BACKUP"
 ```
 
-取得獨立的 OTA 工具。首次接入用上面指定的固定來源。維護 agent 時，將 `FACIAL_BOOTSTRAP_TAG` 及 `FACIAL_BOOTSTRAP_COMMIT` 換成管理者核准的一組工具來源。
+從最新正式 tag 取得獨立的 OTA 工具。若管理者指定工具版本，可用核准的 `FACIAL_BOOTSTRAP_TAG` 和 `FACIAL_BOOTSTRAP_COMMIT` 取代下列自動選版步驟。
 
 ```bash
+FACIAL_BOOTSTRAP_RELEASE=$(facial_latest_stable) &&
+read -r FACIAL_BOOTSTRAP_TAG FACIAL_BOOTSTRAP_COMMIT <<< "$FACIAL_BOOTSTRAP_RELEASE" &&
+printf 'OTA 工具版本 %s (%s)\n' "$FACIAL_BOOTSTRAP_TAG" "$FACIAL_BOOTSTRAP_COMMIT" &&
 FACIAL_TOOLS=$(mktemp -d "$HOME/facial-ota-tools.XXXXXX") &&
 git -C "$FACIAL_TOOLS" init --quiet &&
 git -C "$FACIAL_TOOLS" remote add origin "$FACIAL_REPO" &&

@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.7.1-rc.2 - 2026-12-28
+
+- 安裝與 OTA 工具指南自動選取最新正式 tag 並核對 commit。
+- 初裝建立本機分支，補充既有 detached HEAD 處理方式。
+- 本機 Git 測試通過，現場驗收待完成。
+
 ## v1.7.1-rc.1 - 2026-12-28
 
 - 修復全新主機 Python 與 MediaPipe 安裝，更新 OTA 依賴鎖定。
